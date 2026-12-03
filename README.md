@@ -38,9 +38,11 @@ treated as untrusted input throughout.
 | `spec/training.md` | the training section: optimizer state, hyperparameters and progress, for resuming training |
 | `spec/adapters.md` | adapter files: LoRA pairs that fine-tune a base model without copying it |
 | `spec/conformance.md` | the primitive conformance corpus and how results are checked |
+| `spec/signing.md` | the signature section: Ed25519 signatures over a whole file |
 | `spec/versioning.md`, `spec/security.md` | compatibility promise and threat model |
 | `*.go` | reference reader and writer, zero dependencies |
 | `cmd/mim-inspect` | prints a file's index, metadata and graph |
+| `cmd/mim-sign` | makes signing keys, signs files and checks their signatures |
 | `ref` | reference kernels for the 33 primitives |
 | `interp` | minimal reference executor: runs a graph end to end on the reference kernels |
 | `conformance` | loads the conformance corpus and checks a runtime against it |

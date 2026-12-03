@@ -29,7 +29,7 @@ LARGE_TENSOR_THRESHOLD = 1 << 20
 SECTION_ALIGNMENT = 8
 FLAG_REQUIRED = 1
 
-WEIGHTS, METADATA, GRAPH, REPACK_CACHE, TRAINING = 1, 2, 3, 4, 5
+WEIGHTS, METADATA, GRAPH, REPACK_CACHE, TRAINING, SIGNATURE = 1, 2, 3, 4, 5, 6
 
 Preamble = namedtuple("Preamble", "major minor data_alignment index_offset index_length data_offset data_length file_length")
 Section = namedtuple("Section", "kind flags offset length hash_alg hash")
@@ -155,7 +155,7 @@ class File:
                     raise MIMError("reserved-non-zero", f"section {i} has a hash but no algorithm")
             elif alg != 1:
                 raise MIMError("bad-hash-algorithm", f"section {i} algorithm {alg}")
-            if not 1 <= kind <= 5:
+            if not 1 <= kind <= 6:
                 if flags & FLAG_REQUIRED:
                     raise MIMError("unknown-required-section", f"section kind {kind}")
             else:

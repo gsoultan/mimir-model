@@ -57,9 +57,10 @@ const (
 	SectionGraph       SectionKind = 3
 	SectionRepackCache SectionKind = 4 // reserved, layout not yet specified
 	SectionTraining    SectionKind = 5 // spec/training.md
+	SectionSignature   SectionKind = 6 // spec/signing.md, since container 0.3
 )
 
-func (k SectionKind) known() bool { return k >= SectionWeights && k <= SectionTraining }
+func (k SectionKind) known() bool { return k >= SectionWeights && k <= SectionSignature }
 
 func (k SectionKind) String() string {
 	switch k {
@@ -73,6 +74,8 @@ func (k SectionKind) String() string {
 		return "repack-cache"
 	case SectionTraining:
 		return "training"
+	case SectionSignature:
+		return "signature"
 	}
 	return "unknown"
 }

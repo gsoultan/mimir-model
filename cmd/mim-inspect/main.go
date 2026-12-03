@@ -89,11 +89,32 @@ func inspect(w io.Writer, path string, verify, graph, meta bool) error {
 		}
 		fmt.Fprintf(w, "  %-13s @%d +%d%s  %s\n", s.Kind, s.Offset, s.Length, req, h)
 	}
+	if _, signed := f.Section(mim.SectionSignature); signed {
+		sig, err := f.Signature()
+		if err != nil {
+			return err
+		}
+		who := ""
+		if sig.Signer != "" {
+			who = fmt.Sprintf(" (%q)", sig.Signer)
+		}
+		when := ""
+		if !sig.Time.IsZero() {
+			when = " at " + sig.Time.Format("2006-01-02 15:04:05Z")
+		}
+		fmt.Fprintf(w, "signed by key %s%s%s\n", sig.KeyID(), who, when)
+	}
 	if verify {
 		if err := f.VerifyHashes(); err != nil {
 			return err
 		}
 		fmt.Fprintln(w, "hashes ok")
+		if _, signed := f.Section(mim.SectionSignature); signed {
+			if _, err := f.VerifySignature(); err != nil {
+				return err
+			}
+			fmt.Fprintln(w, "signature ok")
+		}
 	}
 	fmt.Fprintf(w, "tensors: %d\n", f.NumTensors())
 	for i := 0; i < f.NumTensors(); i++ {
