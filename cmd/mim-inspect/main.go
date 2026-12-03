@@ -14,9 +14,16 @@
 // Command mim-inspect prints the index, metadata and graph of a mim file.
 //
 //	mim-inspect [-verify] [-graph] [-meta] model.mim
+//	mim-inspect https://example.com/model.mim
+//	mim-inspect s3://bucket/model.mim
+//
+// A file named by an http(s):// or s3:// URL is read by range: only its
+// index, metadata and graph, and its weights too with -verify (see package
+// remote for the S3 credentials).
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -25,6 +32,7 @@ import (
 	"strings"
 
 	mim "github.com/gsoultan/mimir-model"
+	"github.com/gsoultan/mimir-model/remote"
 )
 
 func main() {
@@ -68,11 +76,27 @@ const banner = `
 `
 
 func inspect(w io.Writer, path string, verify, graph, meta bool) error {
-	f, err := mim.Open(path)
-	if err != nil {
-		return err
+	var f *mim.File
+	if remote.IsURL(path) {
+		// Over the network only the index and small sections are read,
+		// unless -verify needs every byte.
+		m, err := remote.OpenURL(context.Background(), path, remote.Options{})
+		if err != nil {
+			return err
+		}
+		if verify {
+			if err := m.Fetch(context.Background()); err != nil {
+				return err
+			}
+		}
+		f = m.File
+	} else {
+		var err error
+		if f, err = mim.Open(path); err != nil {
+			return err
+		}
+		defer f.Close()
 	}
-	defer f.Close()
 
 	p := f.Preamble()
 	fmt.Fprintf(w, "mim %d.%d  file %d bytes  data alignment %d\n", p.Major, p.Minor, p.FileLength, p.DataAlignment)

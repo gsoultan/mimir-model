@@ -85,25 +85,36 @@ func Parse(b []byte) (*File, error) {
 }
 
 func (f *File) parsePreamble() error {
-	b := f.data
-	if len(b) < PreambleSize {
-		return errf(CodeTruncated, "file is %d bytes, preamble needs %d", len(b), PreambleSize)
+	p, err := ParsePreamble(f.data, uint64(len(f.data)))
+	f.pre = p
+	return err
+}
+
+// ParsePreamble decodes and checks the preamble at the start of b, for a
+// file of size bytes, of which b may hold only the first PreambleSize. It
+// makes the checks Parse makes of the preamble, against size, so that a
+// reader of a file it does not hold whole, such as one read over the
+// network, can find the index before reading it.
+func ParsePreamble(b []byte, size uint64) (Preamble, error) {
+	var pre Preamble
+	if len(b) < PreambleSize || size < PreambleSize {
+		return pre, errf(CodeTruncated, "file is %d bytes, preamble needs %d", size, PreambleSize)
 	}
 	if m := string(b[0:4]); m != Magic && m != LegacyMagic {
-		return errf(CodeBadMagic, "got %q", b[0:4])
+		return pre, errf(CodeBadMagic, "got %q", b[0:4])
 	}
-	p := &f.pre
+	p := &pre
 	p.Major = le.Uint16(b[4:])
 	p.Minor = le.Uint16(b[6:])
 	switch bom := le.Uint32(b[8:]); bom {
 	case ByteOrderMark:
 	case 0x0D0C0B0A:
-		return errf(CodeBigEndian, "big-endian files are not supported")
+		return pre, errf(CodeBigEndian, "big-endian files are not supported")
 	default:
-		return errf(CodeBadByteOrderMark, "got %#08x", bom)
+		return pre, errf(CodeBadByteOrderMark, "got %#08x", bom)
 	}
 	if p.Major != FormatMajor {
-		return errf(CodeUnsupportedVersion, "format %d.%d, reader supports %d.x", p.Major, p.Minor, FormatMajor)
+		return pre, errf(CodeUnsupportedVersion, "format %d.%d, reader supports %d.x", p.Major, p.Minor, FormatMajor)
 	}
 	p.DataAlignment = le.Uint32(b[12:])
 	p.IndexOffset = le.Uint64(b[16:])
@@ -113,38 +124,69 @@ func (f *File) parsePreamble() error {
 	p.FileLength = le.Uint64(b[48:])
 	for _, c := range b[56:64] {
 		if c != 0 {
-			return errf(CodeReservedNonZero, "preamble bytes 56..63")
+			return pre, errf(CodeReservedNonZero, "preamble bytes 56..63")
 		}
 	}
 	a := uint64(p.DataAlignment)
 	if !isPow2(a) || a < MinDataAlignment || a > MaxDataAlignment {
-		return errf(CodeBadAlignment, "data alignment %d", a)
+		return pre, errf(CodeBadAlignment, "data alignment %d", a)
 	}
-	if p.FileLength != uint64(len(b)) {
-		if p.FileLength > uint64(len(b)) {
-			return errf(CodeTruncated, "preamble says %d bytes, have %d", p.FileLength, len(b))
+	if p.FileLength != size {
+		if p.FileLength > size {
+			return pre, errf(CodeTruncated, "preamble says %d bytes, have %d", p.FileLength, size)
 		}
-		return errf(CodeBadLength, "preamble says %d bytes, have %d", p.FileLength, len(b))
+		return pre, errf(CodeBadLength, "preamble says %d bytes, have %d", p.FileLength, size)
 	}
 	if p.IndexLength > MaxIndexLength {
-		return errf(CodeIndexTooLarge, "index is %d bytes, cap is %d", p.IndexLength, MaxIndexLength)
+		return pre, errf(CodeIndexTooLarge, "index is %d bytes, cap is %d", p.IndexLength, MaxIndexLength)
 	}
 	if p.IndexOffset < PreambleSize || p.IndexOffset%SectionAlignment != 0 {
-		return errf(CodeMisaligned, "index offset %d", p.IndexOffset)
+		return pre, errf(CodeMisaligned, "index offset %d", p.IndexOffset)
 	}
 	if !inBounds(p.IndexOffset, p.IndexLength, p.FileLength) {
-		return errf(CodeOutOfBounds, "index [%d,+%d) outside file", p.IndexOffset, p.IndexLength)
+		return pre, errf(CodeOutOfBounds, "index [%d,+%d) outside file", p.IndexOffset, p.IndexLength)
 	}
 	if p.DataOffset%a != 0 {
-		return errf(CodeMisaligned, "data offset %d not a multiple of %d", p.DataOffset, a)
+		return pre, errf(CodeMisaligned, "data offset %d not a multiple of %d", p.DataOffset, a)
 	}
 	if !inBounds(p.DataOffset, p.DataLength, p.FileLength) {
-		return errf(CodeOutOfBounds, "weights [%d,+%d) outside file", p.DataOffset, p.DataLength)
+		return pre, errf(CodeOutOfBounds, "weights [%d,+%d) outside file", p.DataOffset, p.DataLength)
 	}
-	return nil
+	return pre, nil
 }
 
 func inBounds(off, n, size uint64) bool { return off <= size && n <= size-off }
+
+// ParseSections decodes the section table of an index, the bytes
+// [index offset, +index length) of a file, checking only that the index's
+// length agrees with its counts. It is for a reader that fetches a file's
+// sections before it holds the whole file; Parse makes every other check
+// once it does.
+func ParseSections(idx []byte) ([]Section, error) {
+	if len(idx) < IndexHeaderSize {
+		return nil, errf(CodeTruncated, "index header")
+	}
+	nsec := uint64(le.Uint32(idx[0:]))
+	ntens := uint64(le.Uint32(idx[4:]))
+	poolLen := le.Uint64(idx[8:])
+	want := uint64(IndexHeaderSize) + nsec*SectionEntrySize + ntens*TensorEntrySize
+	if poolLen > MaxIndexLength || want+poolLen != uint64(len(idx)) {
+		return nil, errf(CodeBadLength, "index length %d does not match %d sections, %d tensors, %d pool bytes", len(idx), nsec, ntens, poolLen)
+	}
+	secs := make([]Section, nsec)
+	for i := range secs {
+		e := idx[IndexHeaderSize+uint64(i)*SectionEntrySize:]
+		secs[i] = Section{
+			Kind:    SectionKind(le.Uint32(e[0:])),
+			Flags:   le.Uint32(e[4:]),
+			Offset:  le.Uint64(e[8:]),
+			Length:  le.Uint64(e[16:]),
+			HashAlg: HashAlg(e[24]),
+		}
+		copy(secs[i].Hash[:], e[32:64])
+	}
+	return secs, nil
+}
 
 func (f *File) parseIndex() error {
 	p := f.pre

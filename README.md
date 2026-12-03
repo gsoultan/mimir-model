@@ -43,6 +43,7 @@ treated as untrusted input throughout.
 | `*.go` | reference reader and writer, zero dependencies |
 | `cmd/mim-inspect` | prints a file's index, metadata and graph |
 | `cmd/mim-sign` | makes signing keys, signs files and checks their signatures |
+| `remote` | opens a file over HTTP(S) or S3 by byte range: the index first, then only the tensors asked for, in parallel straight into memory; `mim-inspect` and `mim-run` take such URLs |
 | `ref` | reference kernels for the 33 primitives |
 | `interp` | minimal reference executor: runs a graph end to end on the reference kernels |
 | `conformance` | loads the conformance corpus and checks a runtime against it |
