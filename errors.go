@@ -51,6 +51,12 @@ const (
 	CodeBadAdapter         Code = "bad-adapter"
 	CodeNotFound           Code = "not-found"
 	CodeUnsupportedDType   Code = "unsupported-dtype"
+
+	// Signature codes (spec/signing.md). They are not parse errors: a
+	// file that fails a signature check is still a valid file.
+	CodeUnsigned           Code = "unsigned"
+	CodeBadSignature       Code = "bad-signature"
+	CodeUntrustedSignature Code = "untrusted-signature"
 )
 
 // Error is returned for every malformed-input condition. Callers can match on

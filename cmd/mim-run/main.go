@@ -23,10 +23,13 @@
 // from the 40 most likely at the given temperature. -ref runs every
 // standard-library composite through its canonical body on the reference
 // kernels instead of the executor's fast paths: exact to the spec, and
-// very slow.
+// very slow. -m may also be an http(s):// or s3://bucket/key URL: the file
+// is then read by range, its index first and then the tensors the graph
+// uses, in parallel straight into memory, without downloading it to disk.
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
@@ -41,6 +44,7 @@ import (
 	mim "github.com/gsoultan/mimir-model"
 	"github.com/gsoultan/mimir-model/interp"
 	"github.com/gsoultan/mimir-model/ref"
+	"github.com/gsoultan/mimir-model/remote"
 	"github.com/gsoultan/mimir-model/tokenizer"
 )
 
@@ -93,6 +97,18 @@ type model struct {
 }
 
 func load(path string, useRef bool) (*model, error) {
+	if remote.IsURL(path) {
+		// Read by range: the index first, then the graph's tensors in
+		// parallel, straight into memory.
+		rm, err := remote.OpenURL(context.Background(), path, remote.Options{})
+		if err != nil {
+			return nil, err
+		}
+		if err := rm.FetchGraph(context.Background()); err != nil {
+			return nil, err
+		}
+		return newModel(rm.File, useRef)
+	}
 	f, err := mim.Open(path)
 	if err != nil {
 		return nil, err

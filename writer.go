@@ -15,6 +15,7 @@ package mim
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"io"
 	"os"
@@ -32,6 +33,7 @@ type Writer struct {
 	tensors  []wtensor
 	names    map[string]bool
 	sections []wsection
+	sign     *signingKey // set by Sign
 }
 
 type wtensor struct {
@@ -79,6 +81,9 @@ func (w *Writer) AddSection(kind SectionKind, required bool, data []byte) error 
 	if kind == SectionWeights {
 		return errf(CodeDuplicate, "the weights section is written from tensors")
 	}
+	if kind == SectionSignature {
+		return errf(CodeDuplicate, "the signature section is written by Sign")
+	}
 	for _, s := range w.sections {
 		if s.kind == kind {
 			return errf(CodeDuplicate, "two %s sections", kind)
@@ -123,27 +128,12 @@ func (w *Writer) WriteTo(out io.Writer) (int64, error) {
 		nameOff[i] = uint32(len(pool))
 		pool = append(pool, w.tensors[i].Name...)
 	}
-	nsec := len(w.sections) + 1
-	indexLen := uint64(IndexHeaderSize + nsec*SectionEntrySize + len(w.tensors)*TensorEntrySize + len(pool))
-	if indexLen > MaxIndexLength {
-		return 0, errf(CodeIndexTooLarge, "index would be %d bytes", indexLen)
-	}
-
-	// Section placement after the index, 64-byte aligned.
-	pos, _ := alignUp(PreambleSize+indexLen, 64)
-	offs := make([]uint64, len(w.sections))
-	for i, s := range w.sections {
-		offs[i] = pos
-		pos, _ = alignUp(pos+uint64(len(s.data)), 64)
-	}
-	dataOff, _ := alignUp(pos, align)
-	fileLen := dataOff + dataLen
-
-	// Hashes.
-	hashes := make([][32]byte, len(w.sections))
+	// Hashes. Signing needs them whether or not they are written.
+	sections := w.sections
+	hashes := make([][32]byte, len(sections))
 	var wh [32]byte
-	if w.Hash {
-		for i, s := range w.sections {
+	if w.Hash || w.sign != nil {
+		for i, s := range sections {
 			hashes[i] = sha256.Sum256(s.data)
 		}
 		h := sha256.New()
@@ -152,12 +142,38 @@ func (w *Writer) WriteTo(out io.Writer) (int64, error) {
 		}
 		copy(wh[:], h.Sum(nil))
 	}
+	minor := FormatMinor
+	if w.sign != nil {
+		sig, err := w.signature(order, sections, hashes, wh, dataLen)
+		if err != nil {
+			return 0, err
+		}
+		sections = append(sections[:len(sections):len(sections)], wsection{SectionSignature, 0, sig})
+		hashes = append(hashes, sha256.Sum256(sig))
+		minor = FormatMinorSigned
+	}
+
+	nsec := len(sections) + 1
+	indexLen := uint64(IndexHeaderSize + nsec*SectionEntrySize + len(w.tensors)*TensorEntrySize + len(pool))
+	if indexLen > MaxIndexLength {
+		return 0, errf(CodeIndexTooLarge, "index would be %d bytes", indexLen)
+	}
+
+	// Section placement after the index, 64-byte aligned.
+	pos, _ := alignUp(PreambleSize+indexLen, 64)
+	offs := make([]uint64, len(sections))
+	for i, s := range sections {
+		offs[i] = pos
+		pos, _ = alignUp(pos+uint64(len(s.data)), 64)
+	}
+	dataOff, _ := alignUp(pos, align)
+	fileLen := dataOff + dataLen
 
 	// Assemble header bytes.
 	head := make([]byte, PreambleSize+indexLen)
 	copy(head, Magic)
 	le.PutUint16(head[4:], FormatMajor)
-	le.PutUint16(head[6:], FormatMinor)
+	le.PutUint16(head[6:], minor)
 	le.PutUint32(head[8:], ByteOrderMark)
 	le.PutUint32(head[12:], uint32(align))
 	le.PutUint64(head[16:], PreambleSize)
@@ -182,7 +198,7 @@ func (w *Writer) WriteTo(out io.Writer) (int64, error) {
 	}
 	e := idx[IndexHeaderSize:]
 	putSection(e, SectionWeights, FlagRequired, dataOff, dataLen, wh)
-	for i, s := range w.sections {
+	for i, s := range sections {
 		putSection(e[(i+1)*SectionEntrySize:], s.kind, s.flags, offs[i], uint64(len(s.data)), hashes[i])
 	}
 	trows := idx[IndexHeaderSize+nsec*SectionEntrySize:]
@@ -205,7 +221,7 @@ func (w *Writer) WriteTo(out io.Writer) (int64, error) {
 	if _, err := cw.Write(head); err != nil {
 		return cw.n, err
 	}
-	for i, s := range w.sections {
+	for i, s := range sections {
 		if err := cw.pad(offs[i]); err != nil {
 			return cw.n, err
 		}
@@ -220,6 +236,30 @@ func (w *Writer) WriteTo(out io.Writer) (int64, error) {
 		return cw.n, err
 	}
 	return cw.n, nil
+}
+
+// signature signs the manifest of the file being written: the tensors in
+// name order (order), at the offsets WriteTo gave them, and the sections
+// with their hashes and the weights section's length and hash wh.
+func (w *Writer) signature(order []int, sections []wsection, hashes [][32]byte, wh [32]byte, dataLen uint64) ([]byte, error) {
+	tensors := make([]TensorInfo, len(order))
+	for row, i := range order {
+		tensors[row] = w.tensors[i].TensorInfo
+	}
+	secs := []manifestSection{{kind: SectionWeights, flags: FlagRequired, length: dataLen, hash: wh}}
+	for i, s := range sections {
+		secs = append(secs, manifestSection{kind: s.kind, flags: s.flags, length: uint64(len(s.data)), hash: hashes[i]})
+	}
+	k := w.sign
+	digest := manifestDigest(tensors, secs)
+	sig := &Signature{
+		Algorithm: SignatureAlgorithm,
+		PublicKey: k.key.Public().(ed25519.PublicKey),
+		Signer:    k.signer,
+		Time:      k.time,
+	}
+	sig.Value = ed25519.Sign(k.key, signedMessage(digest, k.signer, k.time))
+	return encodeSignature(sig)
 }
 
 func (w *Writer) writeWeights(out io.Writer) error {

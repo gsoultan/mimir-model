@@ -18,16 +18,22 @@
 //	mim-import -graph [-ctx 2048] [-a8=false] [-kv f32] [-slots 1] tinyllama.gguf
 //	mim-import -o model.mim model-00001-of-00002.safetensors model-00002-of-00002.safetensors
 //	mim-import whisper-small/model.safetensors
+//	mim-import -graph -ctx 4096 Qwen2.5-0.5B-Instruct/model.safetensors
 //
 // Several safetensors shards are merged into one file. A safetensors
 // checkpoint of Hugging Face Transformers whose folder holds its
 // config.json is described with it, and with the generation_config.json,
 // preprocessor_config.json and tokenizer.json beside it, when the model is
 // one importer.FromHuggingFace knows (Whisper speech to text, CLIP images
-// and text), so the output runs as it is. Tensors are copied
+// and text, BERT, XLM-RoBERTa and Nomic BERT text encoders, and the Llama,
+// Mistral, Qwen 2 and 3, Gemma 2 and 3 and Phi 3 language models, with
+// tokenizer_config.json, config_sentence_transformers.json and
+// 1_Pooling/config.json when they are there), so the output runs as it
+// is; a language model needs -graph for that, as a GGUF file does. Tensors are copied
 // byte for byte. By default the output holds weights and metadata only;
-// with -graph, a GGUF file of the llama, qwen2, qwen3, gemma2, gemma3 or
-// phi3 architecture (importer.LlamaArchitectures) also gets a
+// with -graph, a GGUF file or Hugging Face checkpoint of the llama, qwen2,
+// qwen3, gemma2, gemma3 or phi3 architecture (importer.LlamaArchitectures)
+// also gets a
 // runnable forward-pass graph with a key-value cache of -ctx positions
 // (default: the model's context length), which mim-run can generate text
 // with. Its
@@ -54,6 +60,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,7 +72,7 @@ func main() {
 	out := flag.String("o", "", "output file (default: first input with the extension replaced by .mim)")
 	bench := flag.Bool("bench", false, "report sizes and load times of the input and the output")
 	nohash := flag.Bool("nohash", false, "do not write section hashes")
-	graph := flag.Bool("graph", false, "build a runnable graph (GGUF llama, qwen2, qwen3, gemma2, gemma3 or phi3 architecture)")
+	graph := flag.Bool("graph", false, "build a runnable graph (GGUF or Hugging Face llama, qwen2, qwen3, gemma2, gemma3 or phi3 architecture)")
 	ctx := flag.Int("ctx", 0, "with -graph, the key-value cache length (default: the model's context length)")
 	a8 := flag.Bool("a8", true, "with -graph, let runtimes round activations to 8 bits in quantized matrix products (dequant_matmul_a8), as llama.cpp does")
 	kv := flag.String("kv", "f16", "with -graph, the key-value cache dtype: f16 or f32")
@@ -160,8 +167,9 @@ func run(w io.Writer, inputs []string, o options) (err error) {
 		}
 	}
 	if o.graph {
-		if src.Format != "gguf" {
-			return fmt.Errorf("-graph needs a GGUF input")
+		arch, _ := src.Metadata["general.architecture"].(string)
+		if src.Format != "gguf" && !(src.Format == "safetensors" && slices.Contains(importer.LlamaArchitectures, arch)) {
+			return fmt.Errorf("-graph needs a GGUF input or a Hugging Face checkpoint of a language model")
 		}
 		c, err := importer.BuildLlama(src, importer.LlamaOptions{Context: o.ctx, A8: o.a8, Cache: o.cache, Slots: o.slots})
 		if err != nil {
@@ -225,6 +233,9 @@ func huggingFace(src *importer.Source, dir string) (string, error) {
 		{"generation_config.json", &files.GenerationConfig},
 		{"preprocessor_config.json", &files.Preprocessor},
 		{"tokenizer.json", &files.Tokenizer},
+		{"tokenizer_config.json", &files.TokenizerConfig},
+		{"config_sentence_transformers.json", &files.SentenceTransformers},
+		{filepath.Join("1_Pooling", "config.json"), &files.Pooling},
 	} {
 		b, err := read(f.name)
 		if err != nil {

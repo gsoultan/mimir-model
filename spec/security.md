@@ -93,8 +93,12 @@ rejects.
   the whole file, so it is optional at open.
 - Hashes detect corruption and casual tampering. They do not authenticate
   the author: an attacker who can replace the file can replace the hashes.
-  Signatures are out of scope for this document and belong in metadata
-  signed over the whole file.
+  A signature section (spec/signing.md) does: it signs the tensor table and
+  the SHA-256 of every other section with an Ed25519 key, so a reader that
+  trusts the key can tell the file is the one that was signed. A reader
+  that loads models from uploads, rented machines or model hubs SHOULD
+  check signatures against the keys it trusts and MAY refuse unsigned
+  files.
 
 ## 6. Implementation guidance
 

@@ -86,7 +86,7 @@ class Writer:
     def add_section(self, kind, data, required=False):
         if kind == C.WEIGHTS:
             raise MIMError("duplicate", "the weights section is written by the writer")
-        if 1 <= kind <= 5 and any(k == kind for k, _, _ in self._sections):
+        if 1 <= kind <= 6 and any(k == kind for k, _, _ in self._sections):
             raise MIMError("duplicate", f"two sections of kind {kind}")
         self._sections.append((kind, required, bytes(data)))
 

@@ -19,10 +19,13 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mim "github.com/gsoultan/mimir-model"
 	"github.com/gsoultan/mimir-model/importer"
@@ -404,5 +407,31 @@ func testSlots(t *testing.T, e *expected) {
 		want := f32b64(t, e.GreedyLogits[i+1])
 		near(t, "step in slot 0", all[:e.Vocab], want, 2e-5)
 		near(t, "step in slot 2", all[e.Vocab:], want, 2e-5)
+	}
+}
+
+// TestRemoteModel generates from a model served over HTTP, read by range,
+// and gets the oracle's tokens, as from the file on disk.
+func TestRemoteModel(t *testing.T) {
+	e := loadExpected(t, "llama")
+	path := importFixture(t, e)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "model.mim", time.Time{}, bytes.NewReader(b))
+	}))
+	defer srv.Close()
+	m, err := load(srv.URL+"/model.mim", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int32
+	if _, _, _, err := m.generate(e.Prompt, len(e.Greedy), 0, 1, func(id int32) { got = append(got, id) }); err != nil {
+		t.Fatal(err)
+	}
+	if !equalIDs(got, e.Greedy) {
+		t.Fatalf("generate gave %v, want %v", got, e.Greedy)
 	}
 }

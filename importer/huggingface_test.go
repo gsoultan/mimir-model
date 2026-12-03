@@ -120,7 +120,8 @@ func TestFromHuggingFaceRejects(t *testing.T) {
 	}{
 		{"hf-whisper", "no config", func(f *HFFiles) { f.Config = nil }, "no config.json"},
 		{"hf-whisper", "no tokenizer", func(f *HFFiles) { f.Tokenizer = nil }, "no tokenizer.json"},
-		{"hf-whisper", "a Llama", func(f *HFFiles) { f.Config = []byte(`{"architectures":["LlamaForCausalLM"],"model_type":"llama"}`) }, "only Whisper and CLIP"},
+		{"hf-whisper", "a GPT-2", func(f *HFFiles) { f.Config = []byte(`{"architectures":["GPT2LMHeadModel"],"model_type":"gpt2"}`) }, "only Whisper, CLIP"},
+		{"hf-whisper", "a Llama without its sizes", func(f *HFFiles) { f.Config = []byte(`{"architectures":["LlamaForCausalLM"],"model_type":"llama"}`) }, "hidden_size is missing"},
 		{"hf-whisper", "a bad config", func(f *HFFiles) { f.Config = []byte(`{"model_type":"whisper","d_model":-3}`) }, "d_model"},
 		{"hf-whisper", "a bad suppress list", func(f *HFFiles) { f.GenerationConfig = []byte(`{"suppress_tokens":[100000]}`) }, "suppressed token"},
 		{"hf-whisper", "a WordPiece tokenizer", func(f *HFFiles) { f.Tokenizer = []byte(`{"model":{"type":"WordPiece"}}`) }, "want BPE"},
