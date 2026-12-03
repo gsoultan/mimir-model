@@ -34,6 +34,14 @@ type HFFiles struct {
 	GenerationConfig []byte
 	Preprocessor     []byte
 	Tokenizer        []byte
+	// TokenizerConfig is tokenizer_config.json: the special tokens, whether
+	// to add the beginning-of-text token and the chat template.
+	TokenizerConfig []byte
+	// SentenceTransformers is config_sentence_transformers.json and
+	// Pooling 1_Pooling/config.json, of an embedding model saved with
+	// sentence-transformers: its prompts and how it pools.
+	SentenceTransformers []byte
+	Pooling              []byte
 }
 
 // HFArchitectures names the Hugging Face model classes FromHuggingFace
@@ -41,6 +49,21 @@ type HFFiles struct {
 var HFArchitectures = map[string]string{
 	"WhisperForConditionalGeneration": "whisper",
 	"CLIPModel":                       "clip",
+
+	"LlamaForCausalLM":               "llama",
+	"MistralForCausalLM":             "llama",
+	"Qwen2ForCausalLM":               "qwen2",
+	"Qwen3ForCausalLM":               "qwen3",
+	"Gemma2ForCausalLM":              "gemma2",
+	"Gemma3ForCausalLM":              "gemma3",
+	"Gemma3ForConditionalGeneration": "gemma3",
+	"Phi3ForCausalLM":                "phi3",
+
+	"BertModel":                           "bert",
+	"BertForSequenceClassification":       "bert",
+	"XLMRobertaModel":                     "bert",
+	"XLMRobertaForSequenceClassification": "bert",
+	"NomicBertModel":                      "nomic-bert",
 }
 
 // FromHuggingFace adds to src, a safetensors checkpoint of Hugging Face
@@ -49,8 +72,13 @@ var HFArchitectures = map[string]string{
 // architecture's prefix and the tokenizer under tokenizer.ggml, as GGUF
 // names them. It knows speech to text with Whisper
 // (WhisperForConditionalGeneration, "whisper") and images and text with
-// CLIP (CLIPModel, "clip"), and returns the architecture. The weights
-// keep their Hugging Face names.
+// CLIP (CLIPModel, "clip"), the decoder-only language models BuildLlama
+// builds graphs for (Llama, Mistral, Qwen 2 and 3, Gemma 2 and 3, Phi 3:
+// see languageMetadata, which also renames their tensors as GGUF does),
+// and text encoders for embeddings and re-ranking (BERT and XLM-RoBERTa as
+// "bert", Nomic BERT as "nomic-bert": see encoderMetadata), and returns
+// the architecture. The weights of the others keep their Hugging Face
+// names.
 //
 // Whisper's tokenizer is byte-level BPE ("gpt2" with the "gpt2"
 // pre-tokenizer), its added tokens (<|endoftext|>, the languages, tasks
@@ -80,13 +108,18 @@ func FromHuggingFace(src *Source, files HFFiles) (string, error) {
 		}
 	}
 	if arch == "" {
-		switch cfg["model_type"] {
-		case "whisper":
-			arch = "whisper"
-		case "clip":
-			arch = "clip"
+		mt, _ := cfg["model_type"].(string)
+		switch {
+		case mt == "whisper" || mt == "clip":
+			arch = mt
+		case hfLanguageTypes[mt] != "":
+			arch = hfLanguageTypes[mt]
+		case mt == "bert" || mt == "xlm-roberta":
+			arch = "bert"
+		case mt == "nomic_bert":
+			arch = "nomic-bert"
 		default:
-			return "", fmt.Errorf("huggingface: model %v of type %v: only Whisper and CLIP checkpoints are known", cfg["architectures"], cfg["model_type"])
+			return "", fmt.Errorf("huggingface: model %v of type %v: only Whisper, CLIP, the Llama, Mistral, Qwen 2 and 3, Gemma 2 and 3 and Phi 3 language models and BERT, XLM-RoBERTa and Nomic BERT encoders are known", cfg["architectures"], cfg["model_type"])
 		}
 	}
 	md := src.Metadata
@@ -107,6 +140,10 @@ func FromHuggingFace(src *Source, files HFFiles) (string, error) {
 		err = whisperMetadata(md, cfg, files)
 	case "clip":
 		err = clipMetadata(md, cfg, files)
+	case "bert", "nomic-bert":
+		err = encoderMetadata(src, arch, cfg, files)
+	default:
+		err = languageMetadata(src, arch, cfg, files)
 	}
 	if err != nil {
 		return "", fmt.Errorf("huggingface: %s: %w", arch, err)
