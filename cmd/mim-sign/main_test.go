@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -42,7 +43,8 @@ func TestSignAndVerify(t *testing.T) {
 		}
 	}
 	ok(run(&out, name, "", "", "", false, "", nil))
-	if st, err := os.Stat(name + ".key"); err != nil || st.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits: only check the file exists there.
+	if st, err := os.Stat(name + ".key"); err != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("private key file: %v %v", st, err)
 	}
 	if err := run(&out, name, "", "", "", false, "", nil); err == nil {
