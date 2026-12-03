@@ -44,8 +44,6 @@ var onnxTypes = map[mim.DType]int64{
 	mim.F8E4M3: 17, mim.F8E5M2: 19,
 }
 
-const onnxInt64 = 7
-
 // ONNX writes the graph of f, with the weights it reads as initializers,
 // as an ONNX model (opset 18) and returns the number of bytes written.
 //

@@ -180,7 +180,7 @@ func encoderTokenizer(md mim.Metadata, files HFFiles) error {
 		return fmt.Errorf("tokenizer.json: %w", err)
 	}
 	var tokens []string
-	types := []int64{}
+	var types []int64
 	switch tj.Model.Type {
 	case "WordPiece":
 		var vm map[string]int64

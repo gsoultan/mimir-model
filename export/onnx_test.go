@@ -33,6 +33,11 @@ func runONNX(t *testing.T, model, expected string) {
 	if err != nil {
 		t.Skip("python3 is not installed")
 	}
+	// Any failure here (no NumPy or ONNX Runtime, or a python3 that is
+	// only an installer stub) means there is nothing to run the model.
+	if out, err := exec.Command(py, "-I", "-c", "import numpy, onnxruntime").CombinedOutput(); err != nil {
+		t.Skipf("ONNX Runtime is not available: %s", bytes.TrimSpace(out))
+	}
 	out, err := exec.Command(py, "-I", "testdata/run_onnx.py", model, expected).CombinedOutput()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 3 {
