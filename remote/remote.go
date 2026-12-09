@@ -125,7 +125,9 @@ func Open(ctx context.Context, src Source, opts Options) (*Model, error) {
 	if opts.MaxBytes > 0 && size > opts.MaxBytes {
 		return nil, fmt.Errorf("remote: the file is %d bytes, more than the %d allowed", size, opts.MaxBytes)
 	}
-	if int64(int(size)) != size {
+	// 2^48 bytes is past the address space of every 64-bit machine Go runs
+	// on, so no check of the system's memory is needed to refuse it.
+	if int64(int(size)) != size || size >= 1<<48 {
 		return nil, &mim.Error{Code: mim.CodeOverflow, Detail: "file too large for memory"}
 	}
 	if err := canReserve(size); err != nil {
