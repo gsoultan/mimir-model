@@ -16,16 +16,26 @@ package remote
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // HTTPOptions configure an HTTP source.
 type HTTPOptions struct {
-	// Client sends the requests; nil means http.DefaultClient.
+	// Client sends the requests; nil means a client whose connections
+	// give up on a server that does not connect, shake hands or start
+	// answering within a minute. Whatever the client, a response whose
+	// body stops arriving for StallTimeout is abandoned and asked for
+	// again, so a stalled server never hangs a load.
 	Client *http.Client
+	// StallTimeout is how long a response body may send nothing before the
+	// request is abandoned; 0 means one minute.
+	StallTimeout time.Duration
 	// Header is added to every request, such as an Authorization header.
 	Header http.Header
 	// Retries is how many times a failed range is asked for again, with a
@@ -52,7 +62,10 @@ func HTTP(ctx context.Context, url string, opts HTTPOptions) (*HTTPSource, error
 		return nil, fmt.Errorf("remote: %q is not an http or https URL", url)
 	}
 	if opts.Client == nil {
-		opts.Client = http.DefaultClient
+		opts.Client = defaultClient
+	}
+	if opts.StallTimeout <= 0 {
+		opts.StallTimeout = time.Minute
 	}
 	if opts.Retries <= 0 {
 		opts.Retries = 3
@@ -64,6 +77,23 @@ func HTTP(ctx context.Context, url string, opts HTTPOptions) (*HTTPSource, error
 	}
 	return s, nil
 }
+
+// defaultClient is http.DefaultClient's transport with bounds on each step
+// before a response starts, so that a server that accepts a connection and
+// then says nothing fails the request instead of hanging it. It has no
+// overall timeout: a large range on a slow link may take as long as it
+// takes, as long as bytes keep arriving (see HTTPOptions.StallTimeout).
+var defaultClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   15 * time.Second,
+	ResponseHeaderTimeout: time.Minute,
+	ExpectContinueTimeout: time.Second,
+}}
 
 // Size returns the file's length.
 func (s *HTTPSource) Size() int64 { return s.size }
@@ -93,7 +123,11 @@ func (s *HTTPSource) ReadAt(ctx context.Context, p []byte, off int64) error {
 
 // get makes one range request and says whether a failure is worth asking
 // again for.
-func (s *HTTPSource) get(ctx context.Context, p []byte, off int64) (bool, error) {
+func (s *HTTPSource) get(parent context.Context, p []byte, off int64) (bool, error) {
+	// The request has its own context so that a body that stops arriving
+	// can be cancelled without cancelling the caller's other requests.
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return false, err
@@ -113,7 +147,7 @@ func (s *HTTPSource) get(ctx context.Context, p []byte, off int64) (bool, error)
 	}
 	res, err := s.opts.Client.Do(req)
 	if err != nil {
-		return ctx.Err() == nil, fmt.Errorf("remote: %w", err)
+		return parent.Err() == nil, fmt.Errorf("remote: %w", err)
 	}
 	defer res.Body.Close()
 	switch {
@@ -140,10 +174,34 @@ func (s *HTTPSource) get(ctx context.Context, p []byte, off int64) (bool, error)
 	} else if total != s.size {
 		return false, fmt.Errorf("remote: %s changed size while it was being read", s.url)
 	}
-	if err := readFull(res.Body, p); err != nil {
-		return true, fmt.Errorf("remote: %s: %w", s.url, err)
+	var stalled atomic.Bool
+	body := &stallReader{r: res.Body, wait: s.opts.StallTimeout}
+	body.timer = time.AfterFunc(s.opts.StallTimeout, func() { stalled.Store(true); cancel() })
+	err = readFull(body, p)
+	body.timer.Stop()
+	if err != nil {
+		if stalled.Load() && parent.Err() == nil {
+			return true, fmt.Errorf("remote: %s sent nothing for %s", s.url, s.opts.StallTimeout)
+		}
+		return parent.Err() == nil, fmt.Errorf("remote: %s: %w", s.url, err)
 	}
 	return false, nil
+}
+
+// stallReader pushes its timer back each time a read brings bytes, so the
+// timer only fires, cancelling the request, when the body stalls.
+type stallReader struct {
+	r     io.Reader
+	timer *time.Timer
+	wait  time.Duration
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if n > 0 {
+		s.timer.Reset(s.wait)
+	}
+	return n, err
 }
 
 // contentRange parses "bytes first-last/total".

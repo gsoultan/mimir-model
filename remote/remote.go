@@ -99,9 +99,20 @@ type Model struct {
 	opts Options
 	buf  []byte
 
+	// fetchMu lets one fetch of tensors run at a time, so that two callers
+	// asking for the same tensor download it once and never write bytes
+	// another caller is reading.
+	fetchMu sync.Mutex
+
 	mu      sync.Mutex
 	fetched []bool // by tensor index in name order
 	bytes   int64  // bytes fetched so far
+
+	// byOffset holds the tensor indexes in the order of their bytes, and
+	// starts their file offsets, so that a request may only be joined
+	// across tensors that are not fetched yet.
+	byOffset []int
+	starts   []int64
 }
 
 // Open reads and validates the index and the small sections of the file
@@ -116,6 +127,9 @@ func Open(ctx context.Context, src Source, opts Options) (*Model, error) {
 	}
 	if int64(int(size)) != size {
 		return nil, &mim.Error{Code: mim.CodeOverflow, Detail: "file too large for memory"}
+	}
+	if err := canReserve(size); err != nil {
+		return nil, err
 	}
 	// The buffer's pages are only given memory as bytes are written to
 	// them, so a file whose weights are never fetched costs its index.
@@ -147,14 +161,47 @@ func Open(ctx context.Context, src Source, opts Options) (*Model, error) {
 		}
 		spans = append(spans, span{int64(s.Offset), int64(s.Length)})
 	}
-	if err := m.fetchSpans(ctx, spans); err != nil {
+	if err := m.fetchSpans(ctx, spans, nil); err != nil {
 		return nil, err
 	}
 	if m.File, err = mim.Parse(m.buf); err != nil {
 		return nil, err
 	}
-	m.fetched = make([]bool, m.File.NumTensors())
+	n := m.File.NumTensors()
+	m.fetched = make([]bool, n)
+	m.byOffset = make([]int, n)
+	m.starts = make([]int64, n)
+	base := int64(pre.DataOffset)
+	for i := range m.byOffset {
+		m.byOffset[i] = i
+		m.starts[i] = base + int64(m.File.TensorAt(i).Offset)
+	}
+	sort.Slice(m.byOffset, func(a, b int) bool { return m.starts[m.byOffset[a]] < m.starts[m.byOffset[b]] })
+	sorted := make([]int64, n)
+	for k, i := range m.byOffset {
+		sorted[k] = m.starts[i]
+	}
+	m.starts = sorted
 	return m, nil
+}
+
+// joinable reports whether the bytes [from, to) hold no tensor that is
+// already fetched, so that a request may read across them without
+// writing over bytes a caller may be reading. m.mu must be held.
+func (m *Model) joinable(from, to int64) bool {
+	first := sort.Search(len(m.starts), func(k int) bool { return m.starts[k] >= from })
+	// A tensor that starts before from and runs into the gap.
+	if k := first - 1; k >= 0 {
+		if i := m.byOffset[k]; m.fetched[i] && m.starts[k]+int64(m.File.TensorAt(i).Length) > from {
+			return false
+		}
+	}
+	for k := first; k < len(m.starts) && m.starts[k] < to; k++ {
+		if m.fetched[m.byOffset[k]] {
+			return false
+		}
+	}
+	return true
 }
 
 // span is a byte range of the file.
@@ -162,7 +209,7 @@ type span struct{ off, n int64 }
 
 // fetchSpans fetches the spans, joined where they nearly touch and cut into
 // chunks, in parallel.
-func (m *Model) fetchSpans(ctx context.Context, spans []span) error {
+func (m *Model) fetchSpans(ctx context.Context, spans []span, join func(from, to int64) bool) error {
 	if len(spans) == 0 {
 		return nil
 	}
@@ -172,7 +219,8 @@ func (m *Model) fetchSpans(ctx context.Context, spans []span) error {
 		if s.n == 0 {
 			continue
 		}
-		if k := len(runs) - 1; k >= 0 && s.off <= runs[k].off+runs[k].n+m.opts.gap() {
+		if k := len(runs) - 1; k >= 0 && s.off <= runs[k].off+runs[k].n+m.opts.gap() &&
+			(join == nil || s.off <= runs[k].off+runs[k].n || join(runs[k].off+runs[k].n, s.off)) {
 			runs[k].n = max(runs[k].n, s.off+s.n-runs[k].off)
 			continue
 		}
@@ -235,12 +283,8 @@ func (m *Model) Fetch(ctx context.Context, names ...string) error {
 			idx = append(idx, i)
 		}
 	} else {
-		pos := make(map[string]int, m.File.NumTensors())
-		for i := 0; i < m.File.NumTensors(); i++ {
-			pos[m.File.TensorAt(i).Name] = i
-		}
 		for _, n := range names {
-			i, ok := pos[n]
+			i, ok := m.File.TensorIndex(n)
 			if !ok {
 				return &mim.Error{Code: mim.CodeNotFound, Detail: fmt.Sprintf("tensor %q", n)}
 			}
@@ -251,6 +295,8 @@ func (m *Model) Fetch(ctx context.Context, names ...string) error {
 }
 
 func (m *Model) fetchTensors(ctx context.Context, idx []int) error {
+	m.fetchMu.Lock()
+	defer m.fetchMu.Unlock()
 	base := int64(m.File.Preamble().DataOffset)
 	var spans []span
 	var todo []int
@@ -264,7 +310,14 @@ func (m *Model) fetchTensors(ctx context.Context, idx []int) error {
 		todo = append(todo, i)
 	}
 	m.mu.Unlock()
-	if err := m.fetchSpans(ctx, spans); err != nil {
+	// Only fetchTensors marks tensors fetched, and fetchMu is held, so the
+	// fetched flags joinable reads cannot change while the spans are joined.
+	join := func(from, to int64) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.joinable(from, to)
+	}
+	if err := m.fetchSpans(ctx, spans, join); err != nil {
 		return err
 	}
 	m.mu.Lock()

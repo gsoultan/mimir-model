@@ -257,3 +257,88 @@ func TestContentRange(t *testing.T) {
 		t.Errorf("got %d %d %d %v", a, b, n, err)
 	}
 }
+
+// A server that sends headers and then stops sending the body is given up
+// on after the stall timeout instead of hanging the load.
+func TestStalledBody(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 0-0/100")
+		w.Header().Set("Content-Length", "1")
+		w.WriteHeader(http.StatusPartialContent)
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	start := time.Now()
+	_, err := HTTP(context.Background(), srv.URL, HTTPOptions{StallTimeout: 50 * time.Millisecond, Retries: 1})
+	if err == nil || !strings.Contains(err.Error(), "sent nothing") {
+		t.Fatalf("stalled server: %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %s", d)
+	}
+}
+
+// sizeSource claims a size and has no bytes.
+type sizeSource int64
+
+func (s sizeSource) Size() int64                                 { return int64(s) }
+func (s sizeSource) ReadAt(context.Context, []byte, int64) error { return nil }
+
+// A source claiming far more bytes than any machine has is refused with an
+// error, where allocating its buffer would end the program.
+func TestHugeClaimedSize(t *testing.T) {
+	for _, size := range []int64{1 << 62, 1 << 46} {
+		if _, err := Open(context.Background(), sizeSource(size), Options{}); err == nil {
+			t.Fatalf("opened a file of %d bytes", size)
+		}
+	}
+}
+
+// Callers fetching the same and neighbouring tensors at once, while others
+// read tensors already fetched, download each byte once and do not race
+// (run with -race).
+func TestConcurrentFetch(t *testing.T) {
+	ctx := context.Background()
+	b := fixture(t)
+	local, err := mim.Parse(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _, _ := serve(t, b)
+	src, err := HTTP(ctx, srv.URL, HTTPOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := Open(ctx, src, Options{ChunkSize: 512, Concurrency: 4, Gap: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := local.NumTensors()
+	done := make(chan error, 2*n)
+	for i := 0; i < n; i++ {
+		for k := 0; k < 2; k++ {
+			go func(i int) {
+				ti := local.TensorAt(i)
+				_, data, err := m.Tensor(ctx, ti.Name)
+				if err == nil && !bytes.Equal(data, local.TensorData(ti)) {
+					err = &mim.Error{Code: mim.CodeHashMismatch, Detail: ti.Name}
+				}
+				done <- err
+			}(i)
+		}
+	}
+	for i := 0; i < 2*n; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Verify(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
