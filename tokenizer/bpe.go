@@ -15,6 +15,7 @@ package tokenizer
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"unicode"
@@ -188,16 +189,18 @@ func split(text string, pre int) []string {
 func splitWords(text string, pre int, fn func(w string)) {
 	cpts := []rune(text)
 	n := len(cpts)
-	// offs[i] is where code point i starts in text.
-	var offs []int
-	if utf8.ValidString(text) {
-		offs = make([]int, n+1)
+	// offs[i] is where code point i starts in text, in 32 bits to halve
+	// what a long text costs; a text too long for them, or not valid
+	// UTF-8, has its words written back from the code points instead.
+	var offs []int32
+	if len(text) <= math.MaxInt32 && utf8.ValidString(text) {
+		offs = make([]int32, n+1)
 		i := 0
 		for off := range text {
-			offs[i] = off
+			offs[i] = int32(off)
 			i++
 		}
-		offs[n] = len(text)
+		offs[n] = int32(len(text))
 	}
 	const none = -1
 	get := func(i int) rune {
@@ -389,7 +392,12 @@ func (e *encoder) add(t *BPE, l, r int) {
 // the model asks for it and bos is true. Special tokens written in the text
 // are tokenized as plain text, as llama.cpp does without parse_special.
 func (t *BPE) Encode(text string, bos bool) []int32 {
+	// Most tokens are a few bytes, so a quarter of the text's length
+	// saves the slice growing several times on its way there.
 	var out []int32
+	if len(text) > 0 {
+		out = make([]int32, 0, len(text)/4+1)
+	}
 	if bos && t.addBOS {
 		out = append(out, t.bos)
 	}

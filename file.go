@@ -418,17 +418,27 @@ func (f *File) TensorAt(i int) TensorInfo {
 
 // Tensor looks a tensor up by name with a binary search over the sorted table.
 func (f *File) Tensor(name string) (TensorInfo, bool) {
-	key := []byte(name)
-	i := sort.Search(int(f.tcount), func(i int) bool {
-		n, _ := f.rowName(f.tensorRow(i))
-		return bytes.Compare(n, key) >= 0
-	})
-	if i < int(f.tcount) {
-		if n, _ := f.rowName(f.tensorRow(i)); bytes.Equal(n, key) {
-			return f.TensorAt(i), true
-		}
+	if i, ok := f.TensorIndex(name); ok {
+		return f.TensorAt(i), true
 	}
 	return TensorInfo{}, false
+}
+
+// TensorIndex returns the position in name order, as TensorAt takes it, of
+// the tensor with the given name, found by a binary search that allocates
+// nothing.
+func (f *File) TensorIndex(name string) (int, bool) {
+	n := int(f.tcount)
+	i := sort.Search(n, func(i int) bool {
+		rn, _ := f.rowName(f.tensorRow(i))
+		return string(rn) >= name
+	})
+	if i < n {
+		if rn, _ := f.rowName(f.tensorRow(i)); string(rn) == name {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // TensorData returns the raw bytes of a tensor, without copying. With an
