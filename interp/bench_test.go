@@ -159,6 +159,9 @@ func TestParallelOutput(t *testing.T) {
 // the outputs the caller keeps and little else. Kernels that run on the
 // calling goroutine must not allocate on every op.
 func TestTinyCNNAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector makes sync.Pool drop buffers at random")
+	}
 	f, err := mim.Open(filepath.Join("..", "testdata", "onnx", "tiny-cnn.mim"))
 	if err != nil {
 		t.Fatal(err)
