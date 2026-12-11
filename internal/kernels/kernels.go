@@ -27,6 +27,7 @@ package kernels
 
 import (
 	"encoding/binary"
+	"unsafe"
 
 	mim "github.com/gsoultan/mimir-model"
 )
@@ -108,7 +109,8 @@ type RowDot struct {
 	rowBytes int
 	row      []byte    // the loaded row, for the fused kernels
 	fused    bool      // whether the loaded row is decoded inside Dot
-	buf      []float32 // the loaded row decoded, otherwise
+	buf      []float32 // the loaded row as float32s, otherwise: own, or an F32 row in place
+	own      []float32 // the decoded row's buffer, made on first need
 	tab      []float32 // per-block scales for the fused kernels
 }
 
@@ -118,15 +120,33 @@ func NewRowDot(dt mim.DType, k int) *RowDot {
 	return &RowDot{dt: dt, k: k, rowBytes: int(uint64(k) / dt.BlockElems() * dt.BlockBytes())}
 }
 
+// Reset readies r for rows of k elements of dtype dt, as NewRowDot does,
+// keeping its scratch space.
+func (r *RowDot) Reset(dt mim.DType, k int) {
+	buf, tab := r.buf, r.tab
+	*r = RowDot{dt: dt, k: k, rowBytes: int(uint64(k) / dt.BlockElems() * dt.BlockBytes()), tab: tab[:0]}
+	if cap(buf) >= k {
+		r.buf = buf[:k]
+	}
+}
+
 // Load prepares row, the bytes of one row, for uses calls to Dot.
 func (r *RowDot) Load(row []byte, uses int) {
 	r.fused = Fused(r.dt) && uses <= DecodeOnce && r.k > 0
 	if !r.fused {
-		if r.buf == nil {
-			r.buf = make([]float32, r.k)
+		// An F32 row is already what Dot reads: use it in place, without a
+		// buffer or a copy. buf is only read, never written, so it may
+		// alias the weights (even a read-only mapping).
+		if v, ok := f32Row(r.dt, row, r.k); ok {
+			r.buf = v
+			return
 		}
+		if r.own == nil {
+			r.own = make([]float32, r.k)
+		}
+		r.buf = r.own
 		// Dequantize cannot fail: callers pass rows of the size K implies.
-		_ = mim.Dequantize(r.dt, row, r.buf)
+		_ = mim.Dequantize(r.dt, row, r.own)
 		return
 	}
 	r.row = row
@@ -218,4 +238,18 @@ func q4kScales(blk []byte, t []float32) {
 		t[4+j] = d * float32(q[j+8]&0xF|(q[j]>>6)<<4)
 		t[12+j] = dmin * float32(q[j+8]>>4|(q[j+4]>>6)<<4)
 	}
+}
+
+// hostLittleEndian is whether float32s in memory have the file's byte
+// order, so that F32 bytes can be read as float32s in place.
+var hostLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
+// f32Row returns row, k float32s of dtype F32, as a []float32 over the
+// same memory, when the host's byte order and row's alignment allow.
+func f32Row(dt mim.DType, row []byte, k int) ([]float32, bool) {
+	if dt != mim.F32 || !hostLittleEndian || k <= 0 || len(row) < 4*k ||
+		uintptr(unsafe.Pointer(unsafe.SliceData(row)))%4 != 0 {
+		return nil, false
+	}
+	return unsafe.Slice((*float32)(unsafe.Pointer(unsafe.SliceData(row))), k), true
 }

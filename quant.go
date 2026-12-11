@@ -85,8 +85,16 @@ func decode(dt DType, src []byte, dst []float32) bool {
 			dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[4*i:]))
 		}
 	case F16:
+		if len(dst) < f16TableMin {
+			for i := range dst {
+				dst[i] = F16ToF32(binary.LittleEndian.Uint16(src[2*i:]))
+			}
+			break
+		}
+		t := f16Table()
+		src = src[:2*len(dst)]
 		for i := range dst {
-			dst[i] = F16ToF32(binary.LittleEndian.Uint16(src[2*i:]))
+			dst[i] = t[binary.LittleEndian.Uint16(src[2*i:])]
 		}
 	case BF16:
 		for i := range dst {

@@ -159,7 +159,7 @@ func topKV1(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) 
 	if err != nil {
 		return nil, err
 	}
-	if a["k"] == nil || k64 < 0 || k64 > int64(x.Shape[ax]) {
+	if a.get("k") == nil || k64 < 0 || k64 > int64(x.Shape[ax]) {
 		return nil, fmt.Errorf("top_k.v1: k = %d for an axis of length %d", k64, x.Shape[ax])
 	}
 	largest, err := a.bool("largest", true)

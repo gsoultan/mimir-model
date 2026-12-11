@@ -13,7 +13,10 @@
 
 package mim
 
-import "math"
+import (
+	"math"
+	"sync"
+)
 
 // This file holds pure-Go conversions between float32 and the narrow float
 // encodings used by the plain and block dtypes. Every conversion is exact
@@ -21,27 +24,39 @@ import "math"
 
 // F16ToF32 converts an IEEE 754 binary16 bit pattern to float32. The
 // conversion is exact; subnormals, infinities and NaNs are preserved.
+//
+// It is small enough to inline. The exponent and mantissa move into place
+// with one shift and one add; only infinities, NaNs and subnormals take
+// another branch, and a subnormal is normalized by an exact float32
+// subtraction instead of a loop.
 func F16ToF32(h uint16) float32 {
-	sign := uint32(h&0x8000) << 16
-	exp := uint32(h>>10) & 0x1F
-	mant := uint32(h & 0x3FF)
-	switch exp {
-	case 0:
-		if mant == 0 {
-			return math.Float32frombits(sign)
-		}
-		// Subnormal: value = mant * 2^-24. Normalize into a float32.
-		e := uint32(127 - 15 + 1)
-		for mant&0x400 == 0 {
-			mant <<= 1
-			e--
-		}
-		return math.Float32frombits(sign | e<<23 | (mant&0x3FF)<<13)
-	case 0x1F:
-		return math.Float32frombits(sign | 0x7F800000 | mant<<13)
+	o := uint32(h&0x7FFF) << 13 // exponent and mantissa, float32-aligned
+	switch o & 0x0F800000 {
+	case 0x0F800000: // infinity or NaN: the top exponent maps to the top
+		o += (255 - 31) << 23
+	case 0: // zero or subnormal: value = mant * 2^-24, exactly
+		o = math.Float32bits(math.Float32frombits(o+113<<23) - math.Float32frombits(113<<23))
+	default:
+		o += (127 - 15) << 23
 	}
-	return math.Float32frombits(sign | (exp+127-15)<<23 | mant<<13)
+	return math.Float32frombits(o | uint32(h&0x8000)<<16)
 }
+
+// f16Table holds the float32 value of every binary16 bit pattern, 256 KiB.
+// Decoding a large F16 tensor reads it instead of converting: a load is
+// cheaper than the branches above. It is built on first use, so a program
+// that never decodes F16 in bulk never pays for it.
+var f16Table = sync.OnceValue(func() *[1 << 16]float32 {
+	t := new([1 << 16]float32)
+	for i := range t {
+		t[i] = F16ToF32(uint16(i))
+	}
+	return t
+})
+
+// f16TableMin is the fewest elements for which decoding through f16Table
+// beats converting each one, the table's first build included.
+const f16TableMin = 4096
 
 // F32ToF16 converts a float32 to an IEEE 754 binary16 bit pattern, rounding to
 // nearest with ties to even. Values too large for binary16 become infinity,

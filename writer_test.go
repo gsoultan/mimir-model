@@ -16,9 +16,11 @@ package mim
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -112,6 +114,33 @@ func TestOpenFile(t *testing.T) {
 	}
 }
 
+// TestCloseConcurrent closes one mapped file from several goroutines at
+// once, as a server dropping a model from two requests might: the mapping
+// must be released once (run with -race), and every Close must succeed.
+func TestCloseConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "m.mim")
+	must(t, sampleWriter(t).WriteFile(path))
+	f, err := Open(path)
+	must(t, err)
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = f.Close()
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		must(t, err)
+	}
+	must(t, f.Close())
+	if f.Bytes() != nil {
+		t.Fatal("bytes still reachable after Close")
+	}
+}
+
 func TestWriterRejects(t *testing.T) {
 	w := NewWriter()
 	if CodeOf(w.AddTensor("a", F32, []uint64{2}, make([]byte, 4))) != CodeSizeMismatch {
@@ -153,5 +182,45 @@ func BenchmarkVerifyHashes(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		must(b, f.VerifyHashes())
+	}
+}
+
+// manyTensorsFile is a file of n small tensors, about the count of a
+// language model's layers, for the Parse cost per tensor.
+func manyTensorsFile(t testing.TB, n int) []byte {
+	w := NewWriter()
+	for i := range n {
+		must(t, w.AddTensor(fmt.Sprintf("blk.%04d.weight", i), F16, []uint64{4, 8}, make([]byte, 64)))
+	}
+	return encode(t, w)
+}
+
+func BenchmarkParseManyTensors(b *testing.B) {
+	data := manyTensorsFile(b, 512)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := Parse(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestParseAllocsFlat checks that Parse allocates a few objects whatever
+// the number of tensors: checking a row allocates nothing. The counts may
+// differ by one, since a toolchain can keep the one-entry span list of a
+// single tensor on the stack.
+func TestParseAllocsFlat(t *testing.T) {
+	allocs := func(n int) float64 {
+		data := manyTensorsFile(t, n)
+		return testing.AllocsPerRun(20, func() {
+			if _, err := Parse(data); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	one, many := allocs(1), allocs(512)
+	if one > 4 || many > 4 {
+		t.Fatalf("Parse allocates %v times for 1 tensor and %v for 512", one, many)
 	}
 }

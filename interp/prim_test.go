@@ -195,7 +195,7 @@ func TestFastCastF16(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, ok := fastCastF16([]*ref.Tensor{x}, mim.F16, x.Shape)
+	got, ok := fastCastF16(nil, []*ref.Tensor{x}, mim.F16, x.Shape)
 	if !ok {
 		t.Fatal("fastCastF16 refused f32 to f16")
 	}

@@ -162,11 +162,12 @@ func computeDType(dt mim.DType) mim.DType {
 	return dt
 }
 
-// attrs reads composite attributes, rejecting unknown keys.
-type attrs map[string]*mim.Attr
+// attrs reads composite attributes, rejecting unknown keys. A call has a
+// handful, so they are looked up in order rather than through a map,
+// which a fast path would otherwise build on every call.
+type attrs []mim.Attr
 
 func readAttrs(list []mim.Attr, known ...string) (attrs, error) {
-	a := attrs{}
 	for i := range list {
 		ok := false
 		for _, k := range known {
@@ -175,13 +176,23 @@ func readAttrs(list []mim.Attr, known ...string) (attrs, error) {
 		if !ok {
 			return nil, fmt.Errorf("unknown attribute %q", list[i].Key)
 		}
-		a[list[i].Key] = &list[i]
 	}
-	return a, nil
+	return attrs(list), nil
+}
+
+// get returns the attribute key, the last one when it appears more than
+// once, or nil.
+func (a attrs) get(key string) *mim.Attr {
+	for i := len(a) - 1; i >= 0; i-- {
+		if a[i].Key == key {
+			return &a[i]
+		}
+	}
+	return nil
 }
 
 func (a attrs) int(key string, def int64) (int64, error) {
-	v := a[key]
+	v := a.get(key)
 	if v == nil {
 		return def, nil
 	}
@@ -192,7 +203,7 @@ func (a attrs) int(key string, def int64) (int64, error) {
 }
 
 func (a attrs) float(key string, def float64) (float64, error) {
-	v := a[key]
+	v := a.get(key)
 	if v == nil {
 		return def, nil
 	}

@@ -236,7 +236,7 @@ func (r *run) fusedConv(first int, f *convFusion, in []*ref.Tensor, sc *scope) (
 		}
 		if handled {
 			for id, t := range consts {
-				sc.vals[id] = t
+				sc.set(id, t)
 				r.live += int64(len(t.Data))
 			}
 			return out[0], true, nil
