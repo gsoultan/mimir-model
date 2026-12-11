@@ -17,6 +17,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
 	"sync"
 
 	mim "github.com/gsoultan/mimir-model"
@@ -54,6 +56,7 @@ const maxReduceTable = 1 << 20
 // dimensions.
 type plan struct {
 	p       *Program
+	slot    *planSlot     // the binding's pool the plan goes back to
 	slots   []*ref.Tensor // the value of each id: fixed, planned, or set by a run
 	steps   []planStep
 	inputs  []uint32
@@ -69,6 +72,7 @@ type planStep struct {
 
 // planSlot holds the plans of one binding.
 type planSlot struct {
+	sym    []int // the binding
 	mu     sync.Mutex
 	free   []*plan
 	made   int
@@ -107,18 +111,24 @@ func (p *Program) planFor(sym []int) *plan {
 	if !p.planable || !p.FastPaths {
 		return nil
 	}
-	key := fmt.Sprint(sym)
-	v, ok := p.plans.Load(key)
-	if !ok {
-		if p.planKeys.Load() >= maxPlanBindings {
-			return nil
-		}
-		v, ok = p.plans.LoadOrStore(key, &planSlot{})
+	// Most programs run with one binding again and again, such as a fixed
+	// batch size; its slot is found without building a key.
+	slot := p.lastPlan.Load()
+	if slot == nil || !slices.Equal(slot.sym, sym) {
+		key := planKey(sym)
+		v, ok := p.plans.Load(key)
 		if !ok {
-			p.planKeys.Add(1)
+			if p.planKeys.Load() >= maxPlanBindings {
+				return nil
+			}
+			v, ok = p.plans.LoadOrStore(key, &planSlot{sym: slices.Clone(sym)})
+			if !ok {
+				p.planKeys.Add(1)
+			}
 		}
+		slot = v.(*planSlot)
+		p.lastPlan.Store(slot)
 	}
-	slot := v.(*planSlot)
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	if slot.failed {
@@ -137,17 +147,25 @@ func (p *Program) planFor(sym []int) *plan {
 		slot.failed = true
 		return nil
 	}
+	pl.slot = slot
 	slot.made++
 	return pl
 }
 
-// release gives a plan back to its program's pool.
-func (p *Program) release(sym []int, pl *plan) {
-	v, ok := p.plans.Load(fmt.Sprint(sym))
-	if !ok {
-		return
+// planKey is the key of a binding in a program's plans.
+func planKey(sym []int) string {
+	var buf [64]byte
+	b := buf[:0]
+	for _, n := range sym {
+		b = strconv.AppendInt(b, int64(n), 10)
+		b = append(b, ',')
 	}
-	slot := v.(*planSlot)
+	return string(b)
+}
+
+// release gives a plan back to its binding's pool.
+func (pl *plan) release() {
+	slot := pl.slot
 	slot.mu.Lock()
 	slot.free = append(slot.free, pl)
 	slot.mu.Unlock()

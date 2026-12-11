@@ -146,7 +146,7 @@ func (j *job) spawn(w int) {
 // serialised by mu; the workers read the current job without it.
 type pool struct {
 	mu     sync.Mutex
-	job    job // the job of the current call, reused
+	job    job                 // the job of the current call, reused
 	n      int                 // workers started
 	seq    atomic.Uint64       // incremented for each job
 	cur    atomic.Pointer[job] // the job for seq

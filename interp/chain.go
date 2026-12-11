@@ -177,7 +177,10 @@ const gatherPiece = 16 << 10
 // gatherPieces does pieces lo to hi-1 of gather.
 func gatherPieces(dst, src []byte, idx []int32, es, lo, hi int) {
 	lo, hi = lo*gatherPiece, min(hi*gatherPiece, len(idx))
-	if es == 4 && littleEndian {
+	// The word-wise path reads src and writes dst as uint32s, so both must
+	// be 4-byte aligned (a caller's tensor may be a byte slice at any
+	// offset) and dst must hold every gathered element.
+	if es == 4 && littleEndian && len(dst) >= 4*len(idx) && aligned4(src) && aligned4(dst) {
 		s := unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(src))), len(src)/4)
 		d := unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(dst))), len(idx))
 		for i, j := range idx[lo:hi] {
@@ -202,4 +205,9 @@ func (r *run) chainOps(first int, ch *chain, x *ref.Tensor) (*ref.Tensor, error)
 		x = outs[0]
 	}
 	return x, nil
+}
+
+// aligned4 reports whether b starts on a 4-byte boundary; an empty b does.
+func aligned4(b []byte) bool {
+	return uintptr(unsafe.Pointer(unsafe.SliceData(b)))%4 == 0
 }

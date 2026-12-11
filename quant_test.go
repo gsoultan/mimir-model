@@ -51,6 +51,33 @@ func sameF32(a, b float32) bool {
 	return math.Float32bits(a) == math.Float32bits(b)
 }
 
+// TestDequantizeF16Table decodes every binary16 pattern in one call, which
+// goes through the lookup table, and checks each against F16ToF32 bit for
+// bit; a short call, which converts each element, must agree too.
+func TestDequantizeF16Table(t *testing.T) {
+	src := make([]byte, 2<<16)
+	for i := 0; i < 1<<16; i++ {
+		binary.LittleEndian.PutUint16(src[2*i:], uint16(i))
+	}
+	dst := make([]float32, 1<<16)
+	if err := Dequantize(F16, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	short := make([]float32, f16TableMin-1)
+	if err := Dequantize(F16, src[:2*len(short)], short); err != nil {
+		t.Fatal(err)
+	}
+	for i, got := range dst {
+		want := math.Float32bits(F16ToF32(uint16(i)))
+		if math.Float32bits(got) != want {
+			t.Fatalf("table: %#04x decoded to %#08x, want %#08x", i, math.Float32bits(got), want)
+		}
+		if i < len(short) && math.Float32bits(short[i]) != want {
+			t.Fatalf("short: %#04x decoded to %#08x, want %#08x", i, math.Float32bits(short[i]), want)
+		}
+	}
+}
+
 func TestF16ToF32Exhaustive(t *testing.T) {
 	for i := 0; i < 1<<16; i++ {
 		h := uint16(i)
@@ -64,6 +91,13 @@ func TestF16ToF32Exhaustive(t *testing.T) {
 		}
 		if back := F32ToF16(got); back != h {
 			t.Fatalf("F32ToF16(F16ToF32(%#04x)) = %#04x", h, back)
+		}
+	}
+	// Infinities and NaNs keep their sign and payload bit for bit.
+	for _, h := range []uint16{0x7C00, 0xFC00, 0x7C01, 0x7E00, 0xFE00, 0xFFFF, 0x7D55} {
+		want := uint32(h&0x8000)<<16 | 0x7F800000 | uint32(h&0x3FF)<<13
+		if got := math.Float32bits(F16ToF32(h)); got != want {
+			t.Errorf("F16ToF32(%#04x) = %#08x, want %#08x", h, got, want)
 		}
 	}
 	// NaN survives the round trip as NaN.

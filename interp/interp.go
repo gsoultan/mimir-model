@@ -68,26 +68,27 @@ type Program struct {
 	FastPaths bool
 
 	g           *mim.Graph
-	fixed       map[uint32]*ref.Tensor // weights and consts, by value id
-	initVars    map[uint32]*ref.Tensor // initial variable values, by value id
-	zeroVars    map[uint32]zeroVar     // variables that start as zeros
-	composites  map[string]uint32      // "name.vN" to subgraph index
-	inplace     map[*mim.Op]uint32     // scatters that may run in place, to their variable
-	frees       [][]uint32             // values each op of the main graph is the last to need
-	noView      map[uint32]bool        // values a reshape must copy from or into (reshapeView)
-	isFixed     map[*ref.Tensor]bool   // the tensors of fixed, which no run changes
-	packed      sync.Map               // a weight of isFixed to its layout for a kernel (convGemm)
-	chains      map[int]*chain         // chains of movement ops of the main graph, by first op
-	convFusions map[int]*convFusion    // convolutions with an epilogue, by op of the main graph
-	gathers     sync.Map               // a chain and input shape to its gather indices
-	gatherElems atomic.Int64           // the indices in gathers, and those not kept
-	arenas      sync.Pool              // *arena, one for each run going on at once
-	planable    bool                   // the main graph can be compiled (plan.go)
-	plans       sync.Map               // a binding of the symbolic dimensions to its *planSlot
-	planKeys    atomic.Int32           // the bindings in plans
-	static      [][]int                // each value's shape when it has no symbolic dimension, by value id
-	fixedByID   []*ref.Tensor          // fixed by value id, nil for the other values: a run's top scope to start from
-	calls       map[*mim.Op]*callSite  // the call ops of every subgraph, resolved
+	fixed       map[uint32]*ref.Tensor   // weights and consts, by value id
+	initVars    map[uint32]*ref.Tensor   // initial variable values, by value id
+	zeroVars    map[uint32]zeroVar       // variables that start as zeros
+	composites  map[string]uint32        // "name.vN" to subgraph index
+	inplace     map[*mim.Op]uint32       // scatters that may run in place, to their variable
+	frees       [][]uint32               // values each op of the main graph is the last to need
+	noView      map[uint32]bool          // values a reshape must copy from or into (reshapeView)
+	isFixed     map[*ref.Tensor]bool     // the tensors of fixed, which no run changes
+	packed      sync.Map                 // a weight of isFixed to its layout for a kernel (convGemm)
+	chains      map[int]*chain           // chains of movement ops of the main graph, by first op
+	convFusions map[int]*convFusion      // convolutions with an epilogue, by op of the main graph
+	gathers     sync.Map                 // a chain and input shape to its gather indices
+	gatherElems atomic.Int64             // the indices in gathers, and those not kept
+	arenas      sync.Pool                // *arena, one for each run going on at once
+	planable    bool                     // the main graph can be compiled (plan.go)
+	plans       sync.Map                 // a binding of the symbolic dimensions to its *planSlot
+	planKeys    atomic.Int32             // the bindings in plans
+	lastPlan    atomic.Pointer[planSlot] // the slot of plans' binding used last
+	static      [][]int                  // each value's shape when it has no symbolic dimension, by value id
+	fixedByID   []*ref.Tensor            // fixed by value id, nil for the other values: a run's top scope to start from
+	calls       map[*mim.Op]*callSite    // the call ops of every subgraph, resolved
 }
 
 // callSite is a call op with its composite's key and attributes worked
@@ -573,12 +574,8 @@ func (s *Session) RunInto(ctx context.Context, inputs, outputs []*ref.Tensor) (e
 		r.shapeSym = append(r.shapeSym[:0], r.sym...)
 	}
 	if pl := s.p.planFor(r.sym); pl != nil {
-		defer s.p.release(r.sym, pl)
-		in := make([]*ref.Tensor, len(main.Inputs))
-		for i, id := range main.Inputs {
-			in[i], _ = top.own(id)
-		}
-		res, err := pl.run(ctx, in)
+		defer pl.release()
+		res, err := pl.run(ctx, inputs)
 		if err != nil {
 			return err
 		}

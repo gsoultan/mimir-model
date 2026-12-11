@@ -154,3 +154,49 @@ func TestParallelOutput(t *testing.T) {
 		}
 	}
 }
+
+// TestTinyCNNAllocs bounds the allocations of a planned run of tiny-cnn:
+// the outputs the caller keeps and little else. Kernels that run on the
+// calling goroutine must not allocate on every op.
+func TestTinyCNNAllocs(t *testing.T) {
+	f, err := mim.Open(filepath.Join("..", "testdata", "onnx", "tiny-cnn.mim"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	p, err := Load(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FastPaths = true
+	in := map[string]*ref.Tensor{"x": f32t([]int{1, 3, 16, 16}, make([]float32, 3*16*16)...)}
+	s := p.NewSession()
+	if _, err := s.Run(in); err != nil { // compiles the plan
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(20, func() {
+		if _, err := s.Run(in); err != nil {
+			t.Fatal(err)
+		}
+	}); n > 16 {
+		t.Fatalf("a run allocates %v times, want at most 16", n)
+	}
+}
+
+// TestGatherUnaligned gathers 4-byte elements from and into byte slices
+// that do not start on a 4-byte boundary, which the word-wise path must
+// leave to the byte-wise one, and checks the result.
+func TestGatherUnaligned(t *testing.T) {
+	srcMem, dstMem := make([]byte, 4*8+1), make([]byte, 4*3+1)
+	src, dst := srcMem[1:], dstMem[1:]
+	for i := range src {
+		src[i] = byte(i)
+	}
+	idx := []int32{7, 0, 3}
+	gatherPieces(dst, src, idx, 4, 0, 1)
+	for i, j := range idx {
+		if got, want := dst[4*i:4*i+4], src[4*j:4*j+4]; string(got) != string(want) {
+			t.Fatalf("element %d: %v, want %v", i, got, want)
+		}
+	}
+}

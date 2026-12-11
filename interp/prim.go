@@ -16,6 +16,7 @@ package interp
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 
 	mim "github.com/gsoultan/mimir-model"
 	"github.com/gsoultan/mimir-model/internal/kernels"
@@ -765,7 +766,11 @@ func (pd *pad) run(x, t *ref.Tensor, fill bool) {
 		return
 	}
 	if fill {
-		parallelWork(pieces(pd.n, padPiece), pd.n/8, func(lo, hi int) { pd.fill(t, lo, hi) })
+		if pd.n/8 < minParallelWork {
+			pd.fill(t, 0, pieces(pd.n, padPiece))
+		} else {
+			parallel(pieces(pd.n, padPiece), func(lo, hi int) { pd.fill(t, lo, hi) })
+		}
 	}
 	pd.copy(x, t)
 }
@@ -773,35 +778,44 @@ func (pd *pad) run(x, t *ref.Tensor, fill bool) {
 // runPlanes pads x into t plane by plane, with the border filled when
 // fill is set.
 func (pd *pad) runPlanes(x, y []float32, fill bool) {
-	v := math.Float32frombits(binary.LittleEndian.Uint32(pd.value))
 	plane, planes := pd.hp*pd.wp, pd.n/max(1, pd.hp*pd.wp)
 	per := max(1, 4096/max(1, plane))
+	// A small pad runs here, without making a closure for the workers.
+	if pd.n/8 < minParallelWork {
+		pd.planeRange(x, y, fill, per, 0, pieces(planes, per))
+		return
+	}
+	parallel(pieces(planes, per), func(lo, hi int) { pd.planeRange(x, y, fill, per, lo, hi) })
+}
+
+// planeRange pads the pieces lo to hi-1, of per planes each, for
+// runPlanes.
+func (pd *pad) planeRange(x, y []float32, fill bool, per, lo, hi int) {
+	v := math.Float32frombits(binary.LittleEndian.Uint32(pd.value))
+	plane, planes := pd.hp*pd.wp, pd.n/max(1, pd.hp*pd.wp)
 	var one [1]int
-	body := func(lo, hi int) {
-		for p := lo * per; p < min(hi*per, planes); p++ {
-			dst, src := y[p*plane:(p+1)*plane], x[p*pd.h*pd.w:(p+1)*pd.h*pd.w]
-			if kernels.PadPlaneF32(dst, src, pd.h, pd.w, pd.hp, pd.wp, pd.top, pd.left, v) {
-				continue
-			}
-			if fill {
-				// The whole plane: a border's many short runs cost more.
-				for done := 0; done < len(dst); {
-					done += copy(dst[done:], pd.slab)
-				}
-			}
-			if pd.h == 0 || pd.w == 0 {
-				continue
-			}
-			at := dst[pd.top*pd.wp+pd.left:]
-			if kernels.PoolF32(kernels.BinAdd, at, src, one[:], pd.w, pd.h, 1, pd.w, pd.wp, 0) {
-				continue
-			}
-			for r := range pd.h {
-				copy(at[r*pd.wp:r*pd.wp+pd.w], src[r*pd.w:(r+1)*pd.w])
+	for p := lo * per; p < min(hi*per, planes); p++ {
+		dst, src := y[p*plane:(p+1)*plane], x[p*pd.h*pd.w:(p+1)*pd.h*pd.w]
+		if kernels.PadPlaneF32(dst, src, pd.h, pd.w, pd.hp, pd.wp, pd.top, pd.left, v) {
+			continue
+		}
+		if fill {
+			// The whole plane: a border's many short runs cost more.
+			for done := 0; done < len(dst); {
+				done += copy(dst[done:], pd.slab)
 			}
 		}
+		if pd.h == 0 || pd.w == 0 {
+			continue
+		}
+		at := dst[pd.top*pd.wp+pd.left:]
+		if kernels.PoolF32(kernels.BinAdd, at, src, one[:], pd.w, pd.h, 1, pd.w, pd.wp, 0) {
+			continue
+		}
+		for r := range pd.h {
+			copy(at[r*pd.wp:r*pd.wp+pd.w], src[r*pd.w:(r+1)*pd.w])
+		}
 	}
-	parallelWork(pieces(planes, per), pd.n/8, body)
 }
 
 // padSlab is the most elements of a pad's slab.
@@ -889,8 +903,11 @@ func copyBox(dst []byte, dstShape, dstOff []int, src []byte, srcShape, srcOff, b
 	}
 	const piece = 64 << 10 // bytes per parallel piece, at least
 	per := max(1, piece/max(1, runBytes))
+	// The workers get copies of the strides and box, so the arrays above,
+	// and the caller's box, stay off the heap on the serial path.
+	pbox, pss, pds := slices.Clone(box[:k]), slices.Clone(ss), slices.Clone(ds)
 	parallel((rows+per-1)/per, func(lo, hi int) {
-		copyRows(dst, src, db, sb, box[:k], ss, ds, runBytes, lo*per, min(hi*per, rows))
+		copyRows(dst, src, db, sb, pbox, pss, pds, runBytes, lo*per, min(hi*per, rows))
 	})
 }
 

@@ -188,3 +188,43 @@ func BenchmarkRowDot(b *testing.B) {
 		})
 	}
 }
+
+// TestRowDotF32InPlace checks that an aligned F32 row is read in place,
+// without allocating, that an unaligned one is copied, and that both give
+// the same products; and that reading in place never writes to the row.
+func TestRowDotF32InPlace(t *testing.T) {
+	const k = 67
+	rng := rand.New(rand.NewSource(3))
+	x := make([]float32, k)
+	for i := range x {
+		x[i] = rng.Float32() - 0.5
+	}
+	mem := make([]byte, 4*k+4) // room to place the row at offset 1
+	row := mem[:4*k]
+	for i := range k {
+		binary.LittleEndian.PutUint32(row[4*i:], math.Float32bits(rng.Float32()-0.5))
+	}
+	keep := append([]byte(nil), row...)
+	r := NewRowDot(mim.F32, k)
+	r.Load(row, 1) // a first load, before measuring
+	var want float32
+	if n := testing.AllocsPerRun(10, func() {
+		r.Load(row, 1)
+		want = r.Dot(x)
+	}); n != 0 {
+		t.Fatalf("aligned F32 Load allocates %v times", n)
+	}
+	if string(row) != string(keep) {
+		t.Fatal("reading the row in place changed it")
+	}
+	off := mem[1 : 1+4*k]
+	copy(off, keep)
+	u := NewRowDot(mim.F32, k)
+	u.Load(off, 1)
+	if got := u.Dot(x); got != want {
+		t.Fatalf("unaligned row: %v, aligned: %v", got, want)
+	}
+	if string(off) != string(keep) {
+		t.Fatal("decoding the unaligned row changed it")
+	}
+}

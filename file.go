@@ -15,8 +15,10 @@ package mim
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 	"sort"
 	"sync"
 	"unicode/utf8"
@@ -60,7 +62,8 @@ type TensorInfo struct {
 // section table.
 type File struct {
 	data     []byte
-	release  func() error
+	release  func() error // unmaps data; run once, by Close
+	closing  sync.Once
 	pre      Preamble
 	sections []Section
 	tcount   uint32
@@ -206,12 +209,16 @@ func (f *File) parseIndex() error {
 	f.pool = idx[want:]
 	f.tcount = uint32(ntens)
 
+	// The preamble, the index and every section, to check that none
+	// overlap. A file has a handful of sections, so the regions sit on the
+	// stack unless it has more; seen is a bit per known kind.
 	type region struct {
 		off, n uint64
 		what   string
 	}
-	regions := []region{{0, PreambleSize, "preamble"}, {p.IndexOffset, p.IndexLength, "index"}}
-	seen := map[SectionKind]bool{}
+	var buf [10]region
+	regions := append(buf[:0], region{0, PreambleSize, "preamble"}, region{p.IndexOffset, p.IndexLength, "index"})
+	var seen uint32
 	f.sections = make([]Section, nsec)
 	for i := range f.sections {
 		e := secBytes[i*SectionEntrySize:]
@@ -245,10 +252,10 @@ func (f *File) parseIndex() error {
 				return errf(CodeUnknownRequired, "section kind %d", s.Kind)
 			}
 		} else {
-			if seen[s.Kind] {
+			if seen&(1<<s.Kind) != 0 {
 				return errf(CodeDuplicate, "two %s sections", s.Kind)
 			}
-			seen[s.Kind] = true
+			seen |= 1 << s.Kind
 		}
 		if !inBounds(s.Offset, s.Length, p.FileLength) {
 			return errf(CodeOutOfBounds, "section %d [%d,+%d)", i, s.Offset, s.Length)
@@ -263,14 +270,14 @@ func (f *File) parseIndex() error {
 		f.sections[i] = s
 		regions = append(regions, region{s.Offset, s.Length, s.Kind.String()})
 	}
-	if !seen[SectionWeights] {
+	if seen&(1<<SectionWeights) == 0 {
 		return errf(CodeMissingSection, "no weights section")
 	}
-	sort.Slice(regions, func(i, j int) bool {
-		if regions[i].off != regions[j].off {
-			return regions[i].off < regions[j].off
+	slices.SortFunc(regions, func(a, b region) int {
+		if a.off != b.off {
+			return cmp.Compare(a.off, b.off)
 		}
-		return regions[i].n < regions[j].n
+		return cmp.Compare(a.n, b.n)
 	})
 	for i := 1; i < len(regions); i++ {
 		prev := regions[i-1]
@@ -293,10 +300,20 @@ func (f *File) rowName(r []byte) ([]byte, error) {
 	return f.pool[off : off+n], nil
 }
 
+// span is the data range of one tensor, for the packing check.
+type span struct{ off, n uint64 }
+
+func cmpSpan(a, b span) int {
+	if a.off != b.off {
+		return cmp.Compare(a.off, b.off)
+	}
+	return cmp.Compare(a.n, b.n)
+}
+
 func (f *File) checkTensors() error {
 	n := int(f.tcount)
 	var prev []byte
-	type span struct{ off, n uint64 }
+	var shape [MaxRank]uint64
 	spans := make([]span, n)
 	for i := 0; i < n; i++ {
 		r := f.tensorRow(i)
@@ -314,28 +331,27 @@ func (f *File) checkTensors() error {
 			return errf(CodeUnsorted, "tensor %q after %q", name, prev)
 		}
 		prev = name
-		ti, err := f.decodeRow(r, name)
+		_, _, off, size, err := checkRow(r, name, &shape)
 		if err != nil {
 			return err
 		}
-		if ti.Offset%tensorAlignment(ti.Length) != 0 {
-			return errf(CodeMisaligned, "tensor %q offset %d", name, ti.Offset)
+		if off%tensorAlignment(size) != 0 {
+			return errf(CodeMisaligned, "tensor %q offset %d", name, off)
 		}
-		if !inBounds(ti.Offset, ti.Length, f.pre.DataLength) {
+		if !inBounds(off, size, f.pre.DataLength) {
 			return errf(CodeOutOfBounds, "tensor %q data", name)
 		}
-		spans[i] = span{ti.Offset, ti.Length}
+		spans[i] = span{off, size}
 	}
 	// Canonical packing: ordered by offset, each tensor starts at the first
 	// aligned position after the previous one, and the weights section ends
 	// exactly at the last tensor. This rules out overlaps, holes and
 	// polyglot files in one pass.
-	sort.SliceStable(spans, func(i, j int) bool {
-		if spans[i].off != spans[j].off {
-			return spans[i].off < spans[j].off
-		}
-		return spans[i].n < spans[j].n
-	})
+	// A writer packs tensors in the order they were added, so the spans
+	// are often in order already and the sort is skipped.
+	if !slices.IsSortedFunc(spans, cmpSpan) {
+		slices.SortStableFunc(spans, cmpSpan)
+	}
 	end := uint64(0)
 	for _, s := range spans {
 		want, _ := alignUp(end, tensorAlignment(s.n))
@@ -354,36 +370,45 @@ func (f *File) checkTensors() error {
 }
 
 func (f *File) decodeRow(r []byte, name []byte) (TensorInfo, error) {
-	ti := TensorInfo{
-		Name:   string(name),
-		DType:  DType(le.Uint32(r[8:])),
-		Offset: le.Uint64(r[80:]),
-		Length: le.Uint64(r[88:]),
+	var shape [MaxRank]uint64
+	dt, rank, off, n, err := checkRow(r, name, &shape)
+	ti := TensorInfo{Name: string(name), DType: dt, Offset: off, Length: n}
+	if err != nil {
+		return ti, err
 	}
-	rank := int(r[12])
+	ti.Shape = append(make([]uint64, 0, rank), shape[:rank]...)
+	return ti, nil
+}
+
+// checkRow decodes and checks a tensor row's dtype, shape, data offset and
+// length, writing the shape into shape. It allocates nothing unless the
+// row is bad, so Parse checks every row of a large model without garbage.
+func checkRow(r, name []byte, shape *[MaxRank]uint64) (dt DType, rank int, off, n uint64, err error) {
+	dt = DType(le.Uint32(r[8:]))
+	off, n = le.Uint64(r[80:]), le.Uint64(r[88:])
+	rank = int(r[12])
 	if r[13] != 0 || r[14] != 0 || r[15] != 0 {
-		return ti, errf(CodeReservedNonZero, "tensor %q reserved bytes", name)
+		return dt, 0, off, n, errf(CodeReservedNonZero, "tensor %q reserved bytes", name)
 	}
 	if rank > MaxRank {
-		return ti, errf(CodeBadShape, "tensor %q rank %d", name, rank)
+		return dt, 0, off, n, errf(CodeBadShape, "tensor %q rank %d", name, rank)
 	}
-	ti.Shape = make([]uint64, rank)
 	for d := 0; d < MaxRank; d++ {
 		v := le.Uint64(r[16+8*d:])
 		if d < rank {
-			ti.Shape[d] = v
+			shape[d] = v
 		} else if v != 0 {
-			return ti, errf(CodeReservedNonZero, "tensor %q unused dims", name)
+			return dt, 0, off, n, errf(CodeReservedNonZero, "tensor %q unused dims", name)
 		}
 	}
-	size, err := ByteSize(ti.DType, ti.Shape)
+	size, err := ByteSize(dt, shape[:rank])
 	if err != nil {
-		return ti, &Error{Code: CodeOf(err), Detail: "tensor " + string(name) + ": " + err.(*Error).Detail}
+		return dt, rank, off, n, &Error{Code: CodeOf(err), Detail: "tensor " + string(name) + ": " + err.(*Error).Detail}
 	}
-	if size != ti.Length {
-		return ti, errf(CodeSizeMismatch, "tensor %q: shape and dtype need %d bytes, entry says %d", name, size, ti.Length)
+	if size != n {
+		return dt, rank, off, n, errf(CodeSizeMismatch, "tensor %q: shape and dtype need %d bytes, entry says %d", name, size, n)
 	}
-	return ti, nil
+	return dt, rank, off, n, nil
 }
 
 // Preamble returns the decoded preamble.
@@ -483,12 +508,24 @@ func (f *File) VerifyHashes() error {
 	return nil
 }
 
-// Close releases the mapping when the File came from Open.
+// Close releases the mapping when the File came from Open. It is safe to
+// call more than once and from several goroutines at once: the mapping is
+// released exactly once, so a second Close can never unmap memory the
+// system has since handed to another mapping. Slices returned by
+// TensorData, Weights, SectionBytes and Bytes point into the mapping and
+// must not be used after Close.
+//
+// There is deliberately no finalizer: those slices do not keep the File
+// reachable, so unmapping when the File is collected could pull memory out
+// from under a caller still reading a tensor. A File from Open must be
+// closed.
 func (f *File) Close() error {
-	if f.release == nil {
-		return nil
-	}
-	r := f.release
-	f.release, f.data = nil, nil
-	return r()
+	var err error
+	f.closing.Do(func() {
+		if f.release != nil {
+			err = f.release()
+			f.release, f.data = nil, nil
+		}
+	})
+	return err
 }
