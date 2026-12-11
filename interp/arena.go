@@ -14,6 +14,7 @@
 package interp
 
 import (
+	"slices"
 	"unsafe"
 
 	mim "github.com/gsoultan/mimir-model"
@@ -47,7 +48,7 @@ type arena struct {
 	// forward pass makes no garbage for them. A header that outlives the
 	// run, an output or a variable's next value, is copied out by the
 	// caller (keep) before the run ends.
-	ropes map[ropeKey]*ropeParams // readRope's results, by call
+	ropes map[ropeKey]ropeEntry // readRope's results, by call
 
 	hdrs  slab[ref.Tensor]
 	ints  slab[int]
@@ -174,8 +175,25 @@ func (a *arena) begin() {
 	a.ints.reset()
 	a.lists.reset()
 	a.prev, a.free = a.free, a.prev
-	clear(a.free)
+	emptyLists(a.free)
 	a.forget()
+}
+
+// maxFreeSizes bounds the buffer sizes a free list map keeps lists for,
+// for runs whose shapes keep changing.
+const maxFreeSizes = 256
+
+// emptyLists empties every list of m, keeping the lists' memory for the
+// next run but letting go of the buffers in them.
+func emptyLists(m map[int][][]byte) {
+	if len(m) > maxFreeSizes {
+		clear(m)
+		return
+	}
+	for n, l := range m {
+		clear(l)
+		m[n] = l[:0]
+	}
 }
 
 // forget drops the buffers handed out, which no longer come back.
@@ -188,7 +206,10 @@ func (a *arena) forget() {
 // back values, which are now the caller's, and those it did not reuse.
 func (a *arena) end() {
 	a.forget()
-	clear(a.prev)
+	emptyLists(a.prev)
+	a.hdrs.reset()
+	a.ints.reset()
+	a.lists.reset()
 }
 
 // bytes returns a buffer of n bytes, all zero when zero is set. With a
@@ -270,12 +291,20 @@ func (a *arena) release(t *ref.Tensor) {
 	a.held = a.held[:last]
 }
 
-// ropeKey identifies a call of rope without frequency factors: its
-// attributes, which belong to the program's call site, and its head size.
+// ropeKey identifies a call of rope: its attributes, which belong to the
+// program's call site, its head size and its frequency factors' tensor.
 type ropeKey struct {
 	attrs *mim.Attr
 	n, d  int
 	v2    bool
+	ff    *ref.Tensor
+}
+
+// ropeEntry is the parameters of a rope call, with a copy of the bytes of
+// the frequency factors they were worked out from.
+type ropeEntry struct {
+	p  *ropeParams
+	ff []byte
 }
 
 // maxRopes bounds the rope calls an arena keeps the parameters of.
@@ -284,24 +313,33 @@ const maxRopes = 1024
 // rope is readRope, keeping the result for the next run: a language model
 // calls rope with the same attributes in every layer of every step.
 func (a *arena) rope(list []mim.Attr, d int, in []*ref.Tensor) (*ropeParams, error) {
-	// Frequency factors are an input, whose values may change from run
-	// to run, so a call with them is not kept.
-	if a == nil || len(list) == 0 || len(in) == 3 {
+	if a == nil {
 		return readRope(list, d, in)
 	}
-	k := ropeKey{attrs: &list[0], n: len(list), d: d, v2: in != nil}
-	if p, ok := a.ropes[k]; ok {
-		return p, nil
+	k := ropeKey{n: len(list), d: d, v2: in != nil}
+	if len(list) > 0 {
+		k.attrs = &list[0]
+	}
+	// Frequency factors are an input whose values may change from run to
+	// run: parameters kept for them are used only while the factors'
+	// bytes are those they were worked out from.
+	var ff []byte
+	if len(in) == 3 {
+		k.ff = in[2]
+		ff = in[2].Data
+	}
+	if c, ok := a.ropes[k]; ok && string(c.ff) == string(ff) {
+		return c.p, nil
 	}
 	p, err := readRope(list, d, in)
 	if err != nil {
 		return nil, err
 	}
 	if a.ropes == nil {
-		a.ropes = map[ropeKey]*ropeParams{}
+		a.ropes = map[ropeKey]ropeEntry{}
 	}
-	if len(a.ropes) < maxRopes {
-		a.ropes[k] = p
+	if _, ok := a.ropes[k]; ok || len(a.ropes) < maxRopes {
+		a.ropes[k] = ropeEntry{p: p, ff: slices.Clone(ff)}
 	}
 	return p, nil
 }

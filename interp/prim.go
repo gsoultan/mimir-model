@@ -49,7 +49,7 @@ func (r *run) fastPrimitive(op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []
 	case mim.OpScatter:
 		return r.scatterInPlace(op, in, dt, shape)
 	case mim.OpCast:
-		return fastCastF16(in, dt, shape)
+		return fastCastF16(r.alloc, in, dt, shape)
 	case mim.OpNeg:
 		return fastNeg(r.alloc, in, dt)
 	}
@@ -67,30 +67,50 @@ func fastNeg(a *arena, in []*ref.Tensor, dt mim.DType) (*ref.Tensor, bool) {
 	for i, v := range x {
 		y[i] = math.Float32frombits(math.Float32bits(v) ^ 1<<31)
 	}
-	return f32Tensor(in[0].Shape, y), true
+	return a.f32Tensor(in[0].Shape, y), true
 }
 
 // fastCastF16 casts an f32 tensor to f16, as a key-value cache in f16
 // needs for every new key and value, in parallel. mim.F32ToF16 rounds as
 // the reference does except in the payload of a NaN, which goes through
 // the reference's rounding.
-func fastCastF16(in []*ref.Tensor, dt mim.DType, shape []int) (*ref.Tensor, bool) {
+func fastCastF16(al *arena, in []*ref.Tensor, dt mim.DType, shape []int) (*ref.Tensor, bool) {
 	if len(in) != 1 || in[0].DType != mim.F32 || dt != mim.F16 || !sameInts(in[0].Shape, shape) {
 		return nil, false
 	}
 	x := f32View(in[0])
-	t := &ref.Tensor{DType: mim.F16, Shape: append([]int{}, shape...), Data: make([]byte, 2*len(x))}
-	parallel(len(x), func(lo, hi int) {
-		for i := lo; i < hi; i++ {
-			h := mim.F32ToF16(x[i])
-			if x[i] != x[i] {
-				h = uint16(ref.RoundFloat(mim.F16, float64(x[i]), false))
-			}
-			binary.LittleEndian.PutUint16(t.Data[2*i:], h)
-		}
-	})
+	t := al.tensor(mim.F16, shape, al.bytes(2*len(x), false))
+	if len(x) < minParallelWork {
+		castF16(t.Data, x, 0, len(x))
+		return t, true
+	}
+	ct := castTasks.get()
+	defer castTasks.put(ct)
+	*ct = castTask{dst: t.Data, x: x}
+	parallelTask(len(x), ct)
 	return t, true
 }
+
+// castF16 writes elements lo to hi-1 of x to dst as f16.
+func castF16(dst []byte, x []float32, lo, hi int) {
+	for i := lo; i < hi; i++ {
+		h := mim.F32ToF16(x[i])
+		if x[i] != x[i] {
+			h = uint16(ref.RoundFloat(mim.F16, float64(x[i]), false))
+		}
+		binary.LittleEndian.PutUint16(dst[2*i:], h)
+	}
+}
+
+// castTask is fastCastF16's work, held in a reused struct.
+type castTask struct {
+	dst []byte
+	x   []float32
+}
+
+var castTasks taskPool[castTask]
+
+func (t *castTask) piece(lo, hi int) { castF16(t.dst, t.x, lo, hi) }
 
 // fastAddMul adds or multiplies two f32 tensors of the output's shape.
 // Float32 addition and multiplication are correctly rounded, as the
@@ -104,13 +124,33 @@ func fastAddMul(al *arena, opc mim.Opcode, in []*ref.Tensor, dt mim.DType, shape
 	y := al.f32(len(a), false)
 	b = b[:len(a)]
 	nan := math.Float32frombits(uint32(ref.RoundFloat(mim.F32, math.NaN(), false)))
-	// Pieces of 4096 elements, so that a small tensor stays on one core.
-	const piece = 4096
-	parallelWork((len(y)+piece-1)/piece, len(y)/4, func(lo, hi int) {
-		lo, hi = lo*piece, min(hi*piece, len(y))
-		binaryF32(opc, a[lo:hi], 1, b[lo:hi], 1, y[lo:hi], nan)
-	})
-	return f32Tensor(shape, y), true
+	// Pieces of addMulPiece elements, so that a small tensor stays on one
+	// core.
+	if len(y)/4 < minParallelWork {
+		binaryF32(opc, a, 1, b, 1, y, nan)
+		return al.f32Tensor(shape, y), true
+	}
+	t := addMulTasks.get()
+	defer addMulTasks.put(t)
+	*t = addMulTask{opc: opc, a: a, b: b, y: y, nan: nan}
+	parallelTask((len(y)+addMulPiece-1)/addMulPiece, t)
+	return al.f32Tensor(shape, y), true
+}
+
+const addMulPiece = 4096
+
+// addMulTask is fastAddMul's work, held in a reused struct.
+type addMulTask struct {
+	opc     mim.Opcode
+	a, b, y []float32
+	nan     float32
+}
+
+var addMulTasks taskPool[addMulTask]
+
+func (t *addMulTask) piece(lo, hi int) {
+	lo, hi = lo*addMulPiece, min(hi*addMulPiece, len(t.y))
+	binaryF32(t.opc, t.a[lo:hi], 1, t.b[lo:hi], 1, t.y[lo:hi], t.nan)
 }
 
 // fastPermute handles permutations of tensors whose elements are whole
@@ -125,7 +165,13 @@ func fastPermute(al *arena, op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []
 		return nil, false
 	}
 	x := in[0]
-	seen := make([]bool, len(shape))
+	var seenBuf [8]bool
+	seen := seenBuf[:0]
+	if len(shape) > len(seenBuf) {
+		seen = make([]bool, len(shape))
+	} else {
+		seen = seenBuf[:len(shape)]
+	}
 	last, moved := -1, false
 	for i, a := range p.Ints {
 		if a < 0 || int(a) >= len(shape) || seen[a] || x.Shape[a] != shape[i] {
@@ -138,7 +184,9 @@ func fastPermute(al *arena, op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []
 		}
 	}
 	if !moved {
-		return &ref.Tensor{DType: dt, Shape: append([]int{}, shape...), Data: append([]byte{}, x.Data...)}, true
+		data := al.bytes(len(x.Data), false)
+		copy(data, x.Data)
+		return al.tensor(dt, shape, data), true
 	}
 	return permuteStrided(al, x, p.Ints, shape)
 }
@@ -149,22 +197,28 @@ func permuteStrided(al *arena, x *ref.Tensor, perm []int64, shape []int) (*ref.T
 	if x.DType.IsBlock() {
 		return nil, false
 	}
-	es, err := ref.ByteSize(x.DType, []int{1})
-	if n8, err8 := ref.ByteSize(x.DType, []int{8}); err != nil || err8 != nil || n8 != 8*es {
+	es := int(x.DType.BlockBytes())
+	if x.DType.BlockElems() != 1 || es <= 0 || len(shape) > 8 {
 		return nil, false
 	}
-	in := permStrides(perm, x.Shape)
+	var inBuf [8]int
+	in := permStridesInto(inBuf[:len(shape)], perm, x.Shape)
 	total := ref.NumElems(shape)
 	y := al.bytes(total*es, false)
 	permuteInto(y, x.Data, in, shape, es)
-	return &ref.Tensor{DType: x.DType, Shape: append([]int{}, shape...), Data: y}, true
+	return al.tensor(x.DType, shape, y), true
 }
 
 // permStrides returns the input stride, in elements, of each output axis
 // of a permutation of xShape by perm.
 func permStrides(perm []int64, xShape []int) []int {
+	return permStridesInto(make([]int, len(xShape)), perm, xShape)
+}
+
+// permStridesInto is permStrides into in, of len(xShape).
+func permStridesInto(in []int, perm []int64, xShape []int) []int {
 	r := len(xShape)
-	in := make([]int, r)
+	clear(in)
 	acc := 1
 	for a := r - 1; a >= 0; a-- {
 		for k, pa := range perm {
@@ -186,7 +240,13 @@ func permuteInto(y, x []byte, in, shape []int, es int) {
 		return
 	}
 	inner, step := shape[r-1], in[r-1]
-	idx := make([]int, r-1)
+	var idxBuf [8]int
+	var idx []int
+	if r-1 <= len(idxBuf) {
+		idx = idxBuf[:r-1]
+	} else {
+		idx = make([]int, r-1)
+	}
 	src := 0
 	for dst := 0; dst < total; dst += inner {
 		if step == 1 {
@@ -292,8 +352,8 @@ func (r *run) scatterInPlace(op *mim.Op, in []*ref.Tensor, dt mim.DType, shape [
 	if axis < 0 || axis >= rank {
 		return nil, false
 	}
-	want := append(append(append([]int{}, shape[:axis]...), ind.Shape...), shape[axis+1:]...)
-	if !sameInts(upd.Shape, want) {
+	if len(upd.Shape) != rank-1+len(ind.Shape) || !sameInts(upd.Shape[:axis], shape[:axis]) ||
+		!sameInts(upd.Shape[axis:axis+len(ind.Shape)], ind.Shape) || !sameInts(upd.Shape[axis+len(ind.Shape):], shape[axis+1:]) {
 		return nil, false
 	}
 	es := int(dt.BlockBytes())
@@ -333,10 +393,10 @@ func fastBroadcast(al *arena, opc mim.Opcode, in []*ref.Tensor, dt mim.DType, sh
 	}
 	var t *ref.Tensor
 	if bc.kind == 'f' {
-		t = f32Tensor(shape, al.f32(bc.n, false))
+		t = al.f32Tensor(shape, al.f32(bc.n, false))
 	} else {
 		// Only the true results are written.
-		t = &ref.Tensor{DType: dt, Shape: append([]int{}, shape...), Data: al.bytes(bc.n, true)}
+		t = al.tensor(dt, shape, al.bytes(bc.n, true))
 	}
 	bc.run(in[0], in[1], t)
 	return t, true
@@ -359,6 +419,8 @@ type broadcast struct {
 	inner int // the last axis
 	per   int // pieces per row
 	nan   float32
+
+	a, b, t *ref.Tensor // the operands and result, during run
 }
 
 // newBroadcast plans opc on operands of dtype idt and shapes as and bs,
@@ -386,7 +448,13 @@ func newBroadcast(opc mim.Opcode, idt mim.DType, as, bs []int, dt mim.DType, sha
 	// Merge adjacent axes along which both operands are broadcast the
 	// same way, then run the last merged axis as the inner loop.
 	sa, sb := 1, 1
-	stA, stB := make([]int, len(shape)), make([]int, len(shape))
+	var stBuf [16]int
+	var stA, stB []int
+	if len(shape) <= 8 {
+		stA, stB = stBuf[:len(shape)], stBuf[8:8+len(shape)]
+	} else {
+		stA, stB = make([]int, len(shape)), make([]int, len(shape))
+	}
 	for i := len(shape) - 1; i >= 0; i-- {
 		if as[i] != 1 {
 			stA[i] = sa
@@ -504,8 +572,17 @@ func (bc *broadcast) rows(a, b, t *ref.Tensor, lo, hi int) {
 
 // run computes t = a op b over the workers.
 func (bc *broadcast) run(a, b, t *ref.Tensor) {
-	parallelWork(bc.outer*bc.per, bc.n, func(lo, hi int) { bc.rows(a, b, t, lo, hi) })
+	n := bc.outer * bc.per
+	if bc.n < minParallelWork {
+		bc.rows(a, b, t, 0, n)
+		return
+	}
+	bc.a, bc.b, bc.t = a, b, t
+	parallelTask(n, bc)
+	bc.a, bc.b, bc.t = nil, nil, nil
 }
+
+func (bc *broadcast) piece(lo, hi int) { bc.rows(bc.a, bc.b, bc.t, lo, hi) }
 
 // binaryF32 sets y[j] to x[j*sx] op z[j*sz] for f32 add, mul or max, with
 // the reference's NaN for a NaN result. Contiguous x with contiguous or
@@ -629,7 +706,7 @@ func (r *run) reshapeView(op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []in
 	if len(x.Data) < n {
 		return nil, false
 	}
-	return &ref.Tensor{DType: dt, Shape: append([]int{}, shape...), Data: x.Data[:n:n]}, true
+	return r.alloc.tensor(dt, shape, x.Data[:n:n]), true
 }
 
 // noViews returns the values reshapeView must copy: variables and the
@@ -670,7 +747,13 @@ func fastShrink(a *arena, op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []in
 		return nil, false
 	}
 	x := in[0]
-	begin := make([]int, len(shape))
+	var boxBuf [16]int
+	var begin, zero []int
+	if len(shape) <= 8 {
+		begin, zero = boxBuf[:len(shape)], boxBuf[8:8+len(shape)]
+	} else {
+		begin, zero = make([]int, len(shape)), make([]int, len(shape))
+	}
 	for i, v := range b.Ints {
 		if v < 0 || int(v)+shape[i] > x.Shape[i] {
 			return nil, false
@@ -681,8 +764,8 @@ func fastShrink(a *arena, op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []in
 	if len(x.Data) < x.NumElems()*es {
 		return nil, false
 	}
-	t := &ref.Tensor{DType: dt, Shape: append([]int{}, shape...), Data: a.bytes(ref.NumElems(shape)*es, false)}
-	copyBox(t.Data, shape, make([]int, len(shape)), x.Data, x.Shape, begin, shape, es)
+	t := a.tensor(dt, shape, a.bytes(ref.NumElems(shape)*es, false))
+	copyBox(t.Data, shape, zero, x.Data, x.Shape, begin, shape, es)
 	return t, true
 }
 

@@ -290,7 +290,7 @@ func dequantMatmulA8(al *arena, in []*ref.Tensor, block int) ([]*ref.Tensor, boo
 		bias = f32View(in[2])
 	}
 	rows := x.NumElems() / m.k
-	y := linearA8(al, f32View(x), rows, &m, bias, block)
+	y := linearA8(al, f32View(x), rows, m, bias, block)
 	return al.one(al.f32Tensor(rowsShape(x.Shape, w.Shape[0]), y)), true, nil
 }
 
@@ -301,7 +301,7 @@ func dequantMatmulA8(al *arena, in []*ref.Tensor, block int) ([]*ref.Tensor, boo
 // those of the one-row kernel, bit for bit, so the output does not depend
 // on how many rows are multiplied together. The activation blocks are block
 // long, and kernels.FusedQ8Blocks must accept the weights' dtype for it.
-func linearA8(al *arena, x []float32, rows int, w *matrixRows, bias []float32, block int) []float32 {
+func linearA8(al *arena, x []float32, rows int, w matrixRows, bias []float32, block int) []float32 {
 	n, k := w.t.Shape[0], w.k
 	acts := q8Batches.Get().(*kernels.Q8Batch)
 	defer q8Batches.Put(acts)
@@ -348,7 +348,7 @@ func linearA8(al *arena, x []float32, rows int, w *matrixRows, bias []float32, b
 	}
 	t := linearA8Tasks.get()
 	defer linearA8Tasks.put(t)
-	*t = linearA8Task{x: x, rows: rows, w: *w, bias: bias, y: y, acts: acts, quantized: quantized,
+	*t = linearA8Task{x: x, rows: rows, w: w, bias: bias, y: y, acts: acts, quantized: quantized,
 		four: four, tiled: tiled, allQuantized: allQuantized, rb: rb}
 	parallelTask(n, t)
 	return y
@@ -511,7 +511,7 @@ var tileDots = sync.Pool{New: func() any { return new(kernels.TileDot) }}
 // rows whether it did. Its results are those of the other 8-bit kernels,
 // bit for bit; a run with a block scale that is not finite, and the weight
 // rows after the last whole run, are left to the caller.
-func linearA8Tiles(acts *kernels.Q8Batch, quantized []bool, w *matrixRows, bias, y []float32) []bool {
+func linearA8Tiles(acts *kernels.Q8Batch, quantized []bool, w matrixRows, bias, y []float32) []bool {
 	n, k := w.t.Shape[0], w.k
 	ta := tileActs.Get().(*kernels.TileActs)
 	defer tileActs.Put(ta)
@@ -569,23 +569,43 @@ func fastRMSNorm(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ 
 	}
 	xv := f32View(x)
 	v := al.f32(len(xv), false)
-	parallelWork(len(v)/n, 2*len(v), func(lo, hi int) {
-		for i := lo * n; i < hi*n; i += n {
-			src, row := xv[i:i+n], v[i:i+n]
-			var ss float64
-			for _, e := range src {
-				ss += float64(e) * float64(e)
-			}
-			inv := float32(1 / math.Sqrt(float64(float32(ss/float64(n)))+float64(float32(eps))))
-			for j, e := range src {
-				row[j] = e * inv
-				if scale != nil {
-					row[j] *= scale[j]
-				}
+	t := rmsTask{x: xv, y: v, scale: scale, n: n, eps: eps}
+	if 2*len(v) < minParallelWork {
+		t.piece(0, len(v)/n)
+	} else {
+		pt := rmsTasks.get()
+		defer rmsTasks.put(pt)
+		*pt = t
+		parallelTask(len(v)/n, pt)
+	}
+	return al.one(al.f32Tensor(x.Shape, v)), true, nil
+}
+
+// rmsTask is fastRMSNorm's work over rows of n, held in a reused struct.
+type rmsTask struct {
+	x, y, scale []float32
+	n           int
+	eps         float64
+}
+
+var rmsTasks taskPool[rmsTask]
+
+func (t *rmsTask) piece(lo, hi int) {
+	n, xv, v, scale, eps := t.n, t.x, t.y, t.scale, t.eps
+	for i := lo * n; i < hi*n; i += n {
+		src, row := xv[i:i+n], v[i:i+n]
+		var ss float64
+		for _, e := range src {
+			ss += float64(e) * float64(e)
+		}
+		inv := float32(1 / math.Sqrt(float64(float32(ss/float64(n)))+float64(float32(eps))))
+		for j, e := range src {
+			row[j] = e * inv
+			if scale != nil {
+				row[j] *= scale[j]
 			}
 		}
-	})
-	return al.one(al.f32Tensor(x.Shape, v)), true, nil
+	}
 }
 
 func fastSwiglu(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
@@ -595,10 +615,24 @@ func fastSwiglu(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [
 	}
 	x, b := f32View(in[0]), f32View(in[1])
 	a := al.f32(len(x), false)
-	parallelWork(len(a), 4*len(a), func(lo, hi int) {
-		kernels.SiluMulF32(x[lo:hi], b[lo:hi], a[lo:hi])
-	})
+	if 4*len(a) < minParallelWork {
+		kernels.SiluMulF32(x, b, a)
+	} else {
+		t := swigluTasks.get()
+		defer swigluTasks.put(t)
+		*t = swigluTask{x: x, b: b, y: a}
+		parallelTask(len(a), t)
+	}
 	return al.one(al.f32Tensor(in[0].Shape, a)), true, nil
+}
+
+// swigluTask is fastSwiglu's work, held in a reused struct.
+type swigluTask struct{ x, b, y []float32 }
+
+var swigluTasks taskPool[swigluTask]
+
+func (t *swigluTask) piece(lo, hi int) {
+	kernels.SiluMulF32(t.x[lo:hi], t.b[lo:hi], t.y[lo:hi])
 }
 
 func position(t *ref.Tensor, i int) float64 {
@@ -634,45 +668,65 @@ func ropeFast(al *arena, list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Ten
 	if err != nil {
 		return nil, false, err
 	}
-	h := p.rotary / 2
 	xv := f32View(x)
 	v := al.f32(len(xv), false)
 	// Each piece takes positions (b, t), computes their angles once and
 	// rotates the rows of every head there.
-	parallelWork(B*T, 4*len(v), func(lo, hi int) {
-		cb := f32Bufs.get(2 * h)
-		defer f32Bufs.put(cb)
-		cs := cb.v
-		for bt := lo; bt < hi; bt++ {
-			b, t := bt/T, bt%T
-			pb := 0
-			if pos.Shape[0] != 1 {
-				pb = b
-			}
-			pp := position(pos, pb*T+t)
+	rt := ropeTasks.get()
+	defer ropeTasks.put(rt)
+	*rt = ropeTask{x: xv, y: v, pos: pos, p: p, H: H, T: T, D: D}
+	if 4*len(v) < minParallelWork {
+		rt.piece(0, B*T)
+	} else {
+		parallelTask(B*T, rt)
+	}
+	return al.one(al.f32Tensor(x.Shape, v)), true, nil
+}
+
+// ropeTask is ropeFast's work over positions, held in a reused struct.
+type ropeTask struct {
+	x, y    []float32
+	pos     *ref.Tensor
+	p       *ropeParams
+	H, T, D int
+}
+
+var ropeTasks taskPool[ropeTask]
+
+func (rt *ropeTask) piece(lo, hi int) {
+	xv, v, pos, p, H, T, D := rt.x, rt.y, rt.pos, rt.p, rt.H, rt.T, rt.D
+	h := p.rotary / 2
+	cb := f32Bufs.get(2 * h)
+	defer f32Bufs.put(cb)
+	cs := cb.v
+	for bt := lo; bt < hi; bt++ {
+		b, t := bt/T, bt%T
+		pb := 0
+		if pos.Shape[0] != 1 {
+			pb = b
+		}
+		pp := position(pos, pb*T+t)
+		for i := 0; i < h; i++ {
+			ang := pp * p.invFreq[i]
+			cs[2*i] = float32(math.Cos(ang) * p.ms)
+			cs[2*i+1] = float32(math.Sin(ang) * p.ms)
+		}
+		for hd := 0; hd < H; hd++ {
+			at := ((b*H+hd)*T + t) * D
+			src, row := xv[at:at+D], v[at:at+D]
+			copy(row, src)
 			for i := 0; i < h; i++ {
-				ang := pp * p.invFreq[i]
-				cs[2*i] = float32(math.Cos(ang) * p.ms)
-				cs[2*i+1] = float32(math.Sin(ang) * p.ms)
-			}
-			for hd := 0; hd < H; hd++ {
-				at := ((b*H+hd)*T + t) * D
-				src, row := xv[at:at+D], v[at:at+D]
-				copy(row, src)
-				for i := 0; i < h; i++ {
-					i1, i2 := i, i+h
-					if p.interleaved {
-						i1, i2 = 2*i, 2*i+1
-					}
-					x1, x2 := src[i1], src[i2]
-					c, s := cs[2*i], cs[2*i+1]
-					row[i1] = x1*c - x2*s
-					row[i2] = x2*c + x1*s
+				i1, i2 := i, i+h
+				if p.interleaved {
+					i1, i2 = 2*i, 2*i+1
 				}
+				x1, x2 := src[i1], src[i2]
+				c, s := cs[2*i], cs[2*i+1]
+				row[i1] = x1*c - x2*s
+				row[i2] = x2*c + x1*s
 			}
 		}
-	})
-	return al.one(al.f32Tensor(x.Shape, v)), true, nil
+	}
 }
 
 func fastAttention(al *arena, list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) ([]*ref.Tensor, bool, error) {

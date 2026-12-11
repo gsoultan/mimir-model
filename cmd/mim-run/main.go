@@ -37,7 +37,6 @@ import (
 	"math/rand"
 	"os"
 	"runtime/pprof"
-	"sort"
 	"time"
 	"unicode/utf8"
 
@@ -188,6 +187,46 @@ func forward(s *interp.Session, ids []int32, pos int) (*ref.Tensor, error) {
 	return logits, nil
 }
 
+// A runner runs one session step by step, reusing its input and output
+// tensors and its logits from step to step, so that generating a token
+// allocates nothing.
+type runner struct {
+	s      *interp.Session
+	in     [2]*ref.Tensor // tokens and positions
+	out    [1]*ref.Tensor
+	logits []float32
+}
+
+// step is the package's step, with the logits in r's buffer, which the
+// next step overwrites.
+func (r *runner) step(ids []int32, pos int) ([]float32, error) {
+	n := len(ids)
+	if r.in[0] == nil || r.in[0].Shape[1] != n {
+		r.in[0], _ = ref.New(mim.I32, []int{1, n})
+		r.in[1], _ = ref.New(mim.I64, []int{1, n})
+	}
+	for i, id := range ids {
+		r.in[0].SetBits(i, uint64(uint32(id)))
+		r.in[1].SetBits(i, uint64(pos+i))
+	}
+	if err := r.s.RunInto(context.Background(), r.in[:], r.out[:]); err != nil {
+		return nil, err
+	}
+	logits := r.out[0]
+	if logits.DType != mim.F32 || len(logits.Shape) != 3 || logits.Shape[1] != n {
+		return nil, fmt.Errorf("logits are %s%v, want f32 [1, %d, V]", logits.DType, logits.Shape, n)
+	}
+	v := logits.Shape[2]
+	if cap(r.logits) < v {
+		r.logits = make([]float32, v)
+	}
+	r.logits = r.logits[:v]
+	for j := range r.logits {
+		r.logits[j] = math.Float32frombits(uint32(logits.Bits((n-1)*v + j)))
+	}
+	return r.logits, nil
+}
+
 // f32s returns n elements of the float32 tensor t from element i.
 func f32s(t *ref.Tensor, i, n int) []float32 {
 	v := make([]float32, n)
@@ -209,25 +248,49 @@ func argmax(v []float32) int32 {
 
 // sample draws from the topK most likely tokens at temperature temp.
 func sample(v []float32, temp float64, topK int, rng *rand.Rand) int32 {
-	idx := make([]int, len(v))
-	for i := range idx {
-		idx[i] = i
+	var buf [64]int
+	idx := topIndices(buf[:0], v, topK)
+	if len(idx) == 0 {
+		return 0
 	}
-	sort.Slice(idx, func(a, b int) bool { return v[idx[a]] > v[idx[b]] })
-	idx = idx[:min(topK, len(idx))]
-	w := make([]float64, len(idx))
 	var sum float64
-	for i, j := range idx {
-		w[i] = math.Exp((float64(v[j]) - float64(v[idx[0]])) / temp)
-		sum += w[i]
+	for _, j := range idx {
+		sum += math.Exp((float64(v[j]) - float64(v[idx[0]])) / temp)
 	}
 	r := rng.Float64() * sum
-	for i, x := range w {
-		if r -= x; r <= 0 {
-			return int32(idx[i])
+	for _, j := range idx {
+		if r -= math.Exp((float64(v[j]) - float64(v[idx[0]])) / temp); r <= 0 {
+			return int32(j)
 		}
 	}
 	return int32(idx[len(idx)-1])
+}
+
+// topIndices appends to dst the indices of the k largest elements of v,
+// largest first, a tie going to the lower index. It reads v once and
+// keeps k candidates in order, rather than sorting all of v.
+func topIndices(dst []int, v []float32, k int) []int {
+	k = min(k, len(v))
+	if k <= 0 {
+		return dst
+	}
+	top := dst[len(dst):len(dst)]
+	better := func(a, b int) bool { return v[a] > v[b] || v[a] == v[b] && a < b }
+	for i := range v {
+		if len(top) == k && !better(i, top[k-1]) {
+			continue
+		}
+		if len(top) < k {
+			top = append(top, i)
+		}
+		at := len(top) - 1
+		for at > 0 && better(i, top[at-1]) {
+			top[at] = top[at-1]
+			at--
+		}
+		top[at] = i
+	}
+	return append(dst, top...)
 }
 
 // generate runs the prompt and up to n new tokens, calling emit with each
@@ -240,10 +303,10 @@ func (m *model) generate(prompt string, n int, temp float64, seed int64, emit fu
 	if len(ids) >= m.context {
 		return 0, 0, 0, fmt.Errorf("the prompt has %d tokens; the context holds %d", len(ids), m.context)
 	}
-	s := m.prog.NewSession()
+	r := &runner{s: m.prog.NewSession()}
 	rng := rand.New(rand.NewSource(seed))
 	start := time.Now()
-	logits, err := step(s, ids, 0)
+	logits, err := r.step(ids, 0)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -264,7 +327,7 @@ func (m *model) generate(prompt string, n int, temp float64, seed int64, emit fu
 		if pos >= m.context || i == n-1 {
 			break
 		}
-		if logits, err = step(s, []int32{next}, pos); err != nil {
+		if logits, err = r.step([]int32{next}, pos); err != nil {
 			return 0, 0, 0, err
 		}
 		pos++

@@ -498,9 +498,12 @@ func (s *Session) RunContext(ctx context.Context, inputs map[string]*ref.Tensor)
 // RunInto is RunContext with the main graph's inputs and outputs in the
 // order the graph lists them: inputs holds one tensor for each input, and
 // outputs, which must have room for one tensor for each output, receives
-// the results. A session's runs after the first reuse its working memory,
-// so that a forward pass of a language model through RunInto allocates
-// next to nothing.
+// the results. An entry of outputs that already holds a tensor of the
+// output's dtype and shape, such as the previous run's, receives the
+// result in its data instead; a weight, constant or variable of the
+// program never does. A session's runs after the first reuse its working
+// memory, so that a forward pass of a language model through RunInto,
+// with its inputs and outputs reused, allocates next to nothing.
 func (s *Session) RunInto(ctx context.Context, inputs, outputs []*ref.Tensor) (err error) {
 	if s.err != nil {
 		return s.err
@@ -600,6 +603,16 @@ func (s *Session) RunInto(ctx context.Context, inputs, outputs []*ref.Tensor) (e
 	}
 	for i, id := range main.Outputs {
 		t, _ := top.get(id)
+		if o := outputs[i]; o != nil && o != t && o.DType == t.DType && sameInts(o.Shape, t.Shape) &&
+			len(o.Data) == len(t.Data) && !r.p.isFixed[o] && !s.isVar(o) {
+			// The caller's tensor takes the result, and the run's buffer
+			// goes back to the arena for the next run.
+			copy(o.Data, t.Data)
+			if !r.sharesUpdate(t) {
+				r.alloc.release(t)
+			}
+			continue
+		}
 		outputs[i] = r.alloc.keep(t)
 	}
 	for _, u := range g.Updates {
@@ -612,6 +625,28 @@ func (s *Session) RunInto(ctx context.Context, inputs, outputs []*ref.Tensor) (e
 		s.owned[v] = true
 	}
 	return nil
+}
+
+// sharesUpdate reports whether the buffer of t backs a variable's next
+// value too.
+func (r *run) sharesUpdate(t *ref.Tensor) bool {
+	i := r.alloc.find(t)
+	for _, u := range r.p.g.Updates {
+		if v, ok := r.top.get(u.Value); ok && (v == t || i >= 0 && r.alloc.find(v) == i) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVar reports whether t is the current value of one of s's variables.
+func (s *Session) isVar(t *ref.Tensor) bool {
+	for _, v := range s.vars {
+		if v == t || len(v.Data) > 0 && len(t.Data) > 0 && &v.Data[0] == &t.Data[0] {
+			return true
+		}
+	}
+	return false
 }
 
 // takeRun returns the session's spare run state, or a new one, ready for

@@ -522,17 +522,22 @@ func readAttention(name string, list []mim.Attr, in []*ref.Tensor) (attnParams, 
 	}
 	if len(in) == 4 {
 		m := in[3]
-		want := []int{B, Hq, q.Shape[2], k.Shape[2]}
+		want := [4]int{B, Hq, q.Shape[2], k.Shape[2]}
 		if len(m.Shape) != 4 || (m.DType != mim.Bool && !isFloat(m.DType)) {
 			return attnParams{}, fmt.Errorf("%s: mask %s%v", name, m.DType, m.Shape)
 		}
 		for i := range want {
 			if m.Shape[i] != want[i] && m.Shape[i] != 1 {
-				return attnParams{}, fmt.Errorf("%s: mask %v does not broadcast to %v", name, m.Shape, want)
+				return attnParams{}, maskError(name, m.Shape, want)
 			}
 		}
 	}
 	return p, nil
+}
+
+// maskError reports a mask of shape got that does not broadcast to want.
+func maskError(name string, got []int, want [4]int) error {
+	return fmt.Errorf("%s: mask %v does not broadcast to %v", name, got, want[:])
 }
 
 // attentionBody returns the canonical body of name, attention.v1 or v2:
