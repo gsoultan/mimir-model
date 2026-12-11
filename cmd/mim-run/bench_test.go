@@ -14,6 +14,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -77,8 +78,8 @@ func BenchmarkPrompt(b *testing.B) {
 // takes its buffers, tensor headers and scratch space from memory it
 // keeps from step to step.
 func TestDecodeAllocs(t *testing.T) {
-	if testing.Short() {
-		t.Skip("imports a fixture")
+	if testing.Short() || raceEnabled {
+		t.Skip("imports a fixture, and the race detector makes pools drop what they keep")
 	}
 	e := loadExpected(t, "llama")
 	m, err := load(importFixture(t, e), false)
@@ -107,5 +108,49 @@ func TestDecodeAllocs(t *testing.T) {
 	t.Logf("%.1f allocations per token", allocs)
 	if allocs > 16 {
 		t.Fatalf("%.1f allocations per generated token, want at most 16", allocs)
+	}
+}
+
+// TestConcurrentSessions runs the oracle's greedy continuation in several
+// sessions of one program at once, each step checked against the oracle,
+// so that the arenas, pools and task structs the runs share or reuse are
+// exercised together (run it with -race).
+func TestConcurrentSessions(t *testing.T) {
+	e := loadExpected(t, "llama")
+	m, err := load(importFixture(t, e), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.f.Close()
+	errs := make(chan error, 6)
+	for range cap(errs) {
+		go func() {
+			errs <- func() error {
+				r := &runner{s: m.prog.NewSession()}
+				for round := 0; round < 3; round++ {
+					logits, err := r.step(e.PromptIDs, 0)
+					if err != nil {
+						return err
+					}
+					pos := len(e.PromptIDs)
+					for i, want := range e.Greedy {
+						if got := argmax(logits); got != want {
+							return fmt.Errorf("round %d step %d: picked %d, oracle picks %d", round, i, got, want)
+						}
+						if logits, err = r.step([]int32{want}, pos); err != nil {
+							return err
+						}
+						pos++
+					}
+					r = &runner{s: m.prog.NewSession()}
+				}
+				return nil
+			}()
+		}()
+	}
+	for range cap(errs) {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
 	}
 }
