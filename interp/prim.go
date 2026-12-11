@@ -306,7 +306,11 @@ func (r *run) scatterInPlace(op *mim.Op, in []*ref.Tensor, dt mim.DType, shape [
 				continue // unspecified effect; the reference skips them too
 			}
 			dst := data.Data[(a*n+int(k))*inner:][:inner]
-			r.undo = append(r.undo, undo{dst: dst, old: append([]byte{}, dst...)})
+			// The old bytes go into one buffer kept from run to run; a
+			// buffer outgrown keeps the bytes already saved in it.
+			at := len(r.undoBuf)
+			r.undoBuf = append(r.undoBuf, dst...)
+			r.undo = append(r.undo, undo{dst: dst, old: r.undoBuf[at:len(r.undoBuf):len(r.undoBuf)]})
 			copy(dst, upd.Data[(a*nj+j)*inner:][:inner])
 		}
 	}

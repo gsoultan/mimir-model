@@ -37,7 +37,7 @@ import (
 // decoded exactly and activations are never quantized, so the
 // dequant_matmul.v1 tolerance holds.
 
-type fastFunc func(attrs []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) (out []*ref.Tensor, handled bool, err error)
+type fastFunc func(al *arena, attrs []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) (out []*ref.Tensor, handled bool, err error)
 
 var fastPaths = map[string]fastFunc{
 	"linear.v1":            fastLinear,
@@ -65,20 +65,20 @@ var fastPaths = map[string]fastFunc{
 // once; both inside the spec's tolerances, rel (16 + 2 abs(x)) u and abs
 // 16 u. A NaN gives the reference's NaN, and infinities the limits, as
 // the bodies do.
-func fastSigmoid(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
-	return fastUnaryF32(list, in, kernels.SigmoidF32)
+func fastSigmoid(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+	return fastUnaryF32(al, list, in, kernels.SigmoidF32)
 }
 
-func fastTanh(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
-	return fastUnaryF32(list, in, kernels.TanhF32)
+func fastTanh(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+	return fastUnaryF32(al, list, in, kernels.TanhF32)
 }
 
 // fastSilu computes silu.v1 of f32 tensors: x times the sigmoid of
 // fastSigmoid, multiplied in float32, within the spec's rel (20 + 2
 // abs(x)) u. A NaN, and the NaN of -inf times 0, give the reference's
 // NaN, as the body does.
-func fastSilu(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
-	return fastUnaryF32(list, in, siluF32)
+func fastSilu(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+	return fastUnaryF32(al, list, in, siluF32)
 }
 
 // siluF32 sets y = x * sigmoid(x) for the elements of y. Far below zero
@@ -99,13 +99,13 @@ func siluF32(y, x []float32, nan float32) {
 	}
 }
 
-func fastUnaryF32(list []mim.Attr, in []*ref.Tensor, f func(y, x []float32, nan float32)) ([]*ref.Tensor, bool, error) {
+func fastUnaryF32(al *arena, list []mim.Attr, in []*ref.Tensor, f func(y, x []float32, nan float32)) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) != 1 || in[0].DType != mim.F32 {
 		return nil, false, nil
 	}
-	y := make([]float32, in[0].NumElems())
+	y := al.f32(in[0].NumElems(), false)
 	unaryF32(y, f32View(in[0]), f)
-	return []*ref.Tensor{f32Tensor(in[0].Shape, y)}, true, nil
+	return al.one(al.f32Tensor(in[0].Shape, y)), true, nil
 }
 
 // unaryF32 sets y = f(x), in pieces across the workers when y is long.
@@ -137,15 +137,16 @@ type matrixRows struct {
 	rowBytes int
 }
 
-func newMatrixRows(t *ref.Tensor) (*matrixRows, bool) {
+func newMatrixRows(t *ref.Tensor) (matrixRows, bool) {
 	if len(t.Shape) != 2 || (t.DType.IsBlock() && uint64(t.Shape[1])%t.DType.BlockElems() != 0) {
-		return nil, false
+		return matrixRows{}, false
 	}
-	n, err := ref.ByteSize(t.DType, []int{t.Shape[1]})
+	k := [1]int{t.Shape[1]}
+	n, err := ref.ByteSize(t.DType, k[:])
 	if err != nil {
-		return nil, false
+		return matrixRows{}, false
 	}
-	return &matrixRows{t: t, k: t.Shape[1], rowBytes: n}, true
+	return matrixRows{t: t, k: t.Shape[1], rowBytes: n}, true
 }
 
 func (m *matrixRows) rowBytesOf(i int) []byte {
@@ -159,9 +160,9 @@ func (m *matrixRows) row(i int, dst []float32) {
 }
 
 // linearF32 computes x [rows, K] times w^T for w [N, K], plus bias.
-func linearF32(x []float32, rows int, w *matrixRows, bias []float32) []float32 {
+func linearF32(al *arena, x []float32, rows int, w *matrixRows, bias []float32) []float32 {
 	n, k := w.t.Shape[0], w.k
-	y := make([]float32, rows*n)
+	y := al.f32(rows*n, false)
 	parallelWork(n, rows*n*k/16, func(lo, hi int) { linearCols(y, x, rows, w, bias, lo, hi) })
 	return y
 }
@@ -170,7 +171,8 @@ func linearF32(x []float32, rows int, w *matrixRows, bias []float32) []float32 {
 // rows rows of the n rows of w.
 func linearCols(y, x []float32, rows int, w *matrixRows, bias []float32, lo, hi int) {
 	n, k := w.t.Shape[0], w.k
-	rd := kernels.NewRowDot(w.t.DType, k)
+	rd := getRowDot(w.t.DType, k)
+	defer rowDots.Put(rd)
 	for j := lo; j < hi; j++ {
 		rd.Load(w.rowBytesOf(j), rows)
 		for i := 0; i < rows; i++ {
@@ -183,7 +185,7 @@ func linearCols(y, x []float32, rows int, w *matrixRows, bias []float32, lo, hi 
 	}
 }
 
-func linearFast(in []*ref.Tensor) ([]*ref.Tensor, bool) {
+func linearFast(al *arena, in []*ref.Tensor) ([]*ref.Tensor, bool) {
 	x, w := in[0], in[1]
 	if x.DType != mim.F32 || len(x.Shape) < 2 {
 		return nil, false
@@ -200,51 +202,71 @@ func linearFast(in []*ref.Tensor) ([]*ref.Tensor, bool) {
 		bias = f32View(in[2])
 	}
 	rows := x.NumElems() / m.k
-	y := linearF32(f32View(x), rows, m, bias)
-	shape := append(append([]int{}, x.Shape[:len(x.Shape)-1]...), w.Shape[0])
-	return []*ref.Tensor{f32Tensor(shape, y)}, true
+	y := linearF32(al, f32View(x), rows, &m, bias)
+	return al.one(al.f32Tensor(rowsShape(x.Shape, w.Shape[0]), y)), true
 }
 
-func fastLinear(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+// rowsShape returns xs with its last dimension replaced by n, in a buffer
+// of its own for up to 8 dimensions, which the caller copies.
+func rowsShape(xs []int, n int) []int {
+	var buf [8]int
+	s := append(buf[:0], xs[:len(xs)-1]...)
+	return append(s, n)
+}
+
+// rowDots keeps the scratch space of kernels.RowDot between calls.
+var rowDots sync.Pool
+
+// getRowDot returns a RowDot for rows of dtype dt and length k from
+// rowDots, to be put back once done.
+func getRowDot(dt mim.DType, k int) *kernels.RowDot {
+	if rd, _ := rowDots.Get().(*kernels.RowDot); rd != nil {
+		rd.Reset(dt, k)
+		return rd
+	}
+	return kernels.NewRowDot(dt, k)
+}
+
+func fastLinear(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) < 2 || len(in) > 3 || in[1].DType != mim.F32 {
 		return nil, false, nil
 	}
-	out, ok := linearFast(in)
+	out, ok := linearFast(al, in)
 	return out, ok, nil
 }
 
-func fastDequantMatmul(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastDequantMatmul(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) < 2 || len(in) > 3 {
 		return nil, false, nil
 	}
 	if err := checkDequantMatmul(in); err != nil {
 		return nil, false, err
 	}
-	out, ok := linearFast(in)
+	out, ok := linearFast(al, in)
 	return out, ok, nil
 }
 
 // fastDequantMatmulA8 runs dequant_matmul_a8.v1 with the activations
 // quantized to 8-bit blocks where the kernels allow (spec/stdlib.md section
 // 3.4), and as dequant_matmul.v1 otherwise.
-func fastDequantMatmulA8(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastDequantMatmulA8(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 {
 		return nil, false, nil
 	}
-	return dequantMatmulA8(in, 32)
+	return dequantMatmulA8(al, in, 32)
 }
 
 // fastDequantMatmulA8V2 runs dequant_matmul_a8.v2 as fastDequantMatmulA8
 // does, with activation blocks of the call's block attribute.
-func fastDequantMatmulA8V2(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastDequantMatmulA8V2(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	block, err := a8Block(list)
 	if err != nil {
 		return nil, false, err
 	}
-	return dequantMatmulA8(in, block)
+	return dequantMatmulA8(al, in, block)
 }
 
-func dequantMatmulA8(in []*ref.Tensor, block int) ([]*ref.Tensor, bool, error) {
+func dequantMatmulA8(al *arena, in []*ref.Tensor, block int) ([]*ref.Tensor, bool, error) {
 	if len(in) < 2 || len(in) > 3 {
 		return nil, false, nil
 	}
@@ -253,7 +275,7 @@ func dequantMatmulA8(in []*ref.Tensor, block int) ([]*ref.Tensor, bool, error) {
 	}
 	x, w := in[0], in[1]
 	if !kernels.FusedQ8Blocks(w.DType, block) {
-		out, ok := linearFast(in)
+		out, ok := linearFast(al, in)
 		return out, ok, nil
 	}
 	m, ok := newMatrixRows(w)
@@ -268,9 +290,8 @@ func dequantMatmulA8(in []*ref.Tensor, block int) ([]*ref.Tensor, bool, error) {
 		bias = f32View(in[2])
 	}
 	rows := x.NumElems() / m.k
-	y := linearA8(f32View(x), rows, m, bias, block)
-	shape := append(append([]int{}, x.Shape[:len(x.Shape)-1]...), w.Shape[0])
-	return []*ref.Tensor{f32Tensor(shape, y)}, true, nil
+	y := linearA8(al, f32View(x), rows, &m, bias, block)
+	return al.one(al.f32Tensor(rowsShape(x.Shape, w.Shape[0]), y)), true, nil
 }
 
 // linearA8 is linearF32 with each row of x quantized to 8-bit blocks. Rows
@@ -280,18 +301,25 @@ func dequantMatmulA8(in []*ref.Tensor, block int) ([]*ref.Tensor, bool, error) {
 // those of the one-row kernel, bit for bit, so the output does not depend
 // on how many rows are multiplied together. The activation blocks are block
 // long, and kernels.FusedQ8Blocks must accept the weights' dtype for it.
-func linearA8(x []float32, rows int, w *matrixRows, bias []float32, block int) []float32 {
+func linearA8(al *arena, x []float32, rows int, w *matrixRows, bias []float32, block int) []float32 {
 	n, k := w.t.Shape[0], w.k
 	acts := q8Batches.Get().(*kernels.Q8Batch)
 	defer q8Batches.Put(acts)
 	acts.Reset(k, rows)
-	quantized := make([]bool, rows)
-	parallel(rows, func(lo, hi int) {
-		for i := lo; i < hi; i++ {
-			quantized[i] = acts.Row(i).QuantizeBlocks(x[i*k:(i+1)*k], block)
-		}
-	})
-	y := make([]float32, rows*n)
+	qb := bools.get(2 * rows)
+	defer bools.put(qb)
+	quantized, four := qb.v[:rows], qb.v[rows:]
+	clear(four)
+	if rows == 1 {
+		quantized[0] = acts.Row(0).QuantizeBlocks(x[:k], block)
+	} else {
+		parallel(rows, func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				quantized[i] = acts.Row(i).QuantizeBlocks(x[i*k:(i+1)*k], block)
+			}
+		})
+	}
+	y := al.f32(rows*n, false)
 	// tiled[j/16] reports whether the tile kernels (AMX or VNNI) computed
 	// weight rows j to j+15 for the quantized rows of x. A last group of
 	// fewer than 16 rows goes with the others: running the four-row
@@ -302,7 +330,6 @@ func linearA8(x []float32, rows int, w *matrixRows, bias []float32, block int) [
 	}
 	// four[i] reports whether rows i to i+3 are all quantized.
 	x4 := kernels.FusedQ8x4(w.t.DType) || block == 256
-	four := make([]bool, rows)
 	for i := 0; x4 && i+4 <= rows; i++ {
 		four[i] = quantized[i] && quantized[i+1] && quantized[i+2] && quantized[i+3]
 	}
@@ -316,68 +343,144 @@ func linearA8(x []float32, rows int, w *matrixRows, bias []float32, block int) [
 	for _, q := range quantized {
 		allQuantized = allQuantized && q
 	}
-	// A run of 16 weight rows that the tile kernels computed for every
-	// row of x is done.
-	tileDone := func(j int) bool { return j/kernels.TileRows < len(tiled) && tiled[j/kernels.TileRows] }
 	if allQuantized && n%kernels.TileRows == 0 && len(tiled) == n/kernels.TileRows && !slices.Contains(tiled, false) {
 		return y
 	}
-	parallel(n, func(lo, hi int) {
-		rd := kernels.NewRowDot(w.t.DType, k)
-		var out [4]float32
-		// refused[j-lo] reports that a block scale of weight row j is not
-		// finite, so the 8-bit kernels refuse the row.
-		refused := make([]bool, hi-lo)
-		for r0 := 0; r0 < rows; r0 += rb {
-			r1 := min(rows, r0+rb)
-			for j := lo; j < hi; j++ {
-				done := tileDone(j)
-				if done && allQuantized {
-					continue
-				}
-				row := w.rowBytesOf(j)
-				rd.LoadQ8(row)
-				q8, loaded := !refused[j-lo], false
-				for i := r0; i < r1; {
-					if done && quantized[i] {
-						i++
-						continue
-					}
-					if q8 && four[i] && i+4 <= r1 {
-						if q8 = rd.DotQ8x4(acts, i, &out); q8 {
-							for r, s := range out {
-								if bias != nil {
-									s += bias[j]
-								}
-								y[(i+r)*n+j] = s
-							}
-							i += 4
-							continue
-						}
-					}
-					var s float32
-					if q8 && quantized[i] {
-						s, q8 = rd.DotQ8(acts.Row(i))
-					}
-					if !q8 || !quantized[i] {
-						if !loaded {
-							rd.Load(row, rows)
-							loaded = true
-						}
-						s = rd.Dot(x[i*k : (i+1)*k])
-					}
-					if bias != nil {
-						s += bias[j]
-					}
-					y[i*n+j] = s
-					i++
-				}
-				refused[j-lo] = !q8
-			}
-		}
-	})
+	t := linearA8Tasks.get()
+	defer linearA8Tasks.put(t)
+	*t = linearA8Task{x: x, rows: rows, w: *w, bias: bias, y: y, acts: acts, quantized: quantized,
+		four: four, tiled: tiled, allQuantized: allQuantized, rb: rb}
+	parallelTask(n, t)
 	return y
 }
+
+// linearA8Task is the work of linearA8 over the weight rows, held in a
+// reused struct so that a call allocates nothing.
+type linearA8Task struct {
+	x               []float32
+	rows            int
+	w               matrixRows
+	bias, y         []float32
+	acts            *kernels.Q8Batch
+	quantized, four []bool
+	tiled           []bool
+	allQuantized    bool
+	rb              int
+}
+
+var linearA8Tasks taskPool[linearA8Task]
+
+// tileDone reports whether the tile kernels computed weight rows j's run
+// of 16 for every quantized row of x.
+func (t *linearA8Task) tileDone(j int) bool {
+	return j/kernels.TileRows < len(t.tiled) && t.tiled[j/kernels.TileRows]
+}
+
+// piece computes weight rows lo to hi-1 for every row of x.
+func (t *linearA8Task) piece(lo, hi int) {
+	w, x, y, bias, acts := &t.w, t.x, t.y, t.bias, t.acts
+	quantized, four, rows, rb := t.quantized, t.four, t.rows, t.rb
+	n, k := w.t.Shape[0], w.k
+	rd := getRowDot(w.t.DType, k)
+	defer rowDots.Put(rd)
+	var out [4]float32
+	// refused[j-lo] reports that a block scale of weight row j is not
+	// finite, so the 8-bit kernels refuse the row.
+	rf := bools.get(hi - lo)
+	defer bools.put(rf)
+	refused := rf.v
+	clear(refused)
+	for r0 := 0; r0 < rows; r0 += rb {
+		r1 := min(rows, r0+rb)
+		for j := lo; j < hi; j++ {
+			done := t.tileDone(j)
+			if done && t.allQuantized {
+				continue
+			}
+			row := w.rowBytesOf(j)
+			rd.LoadQ8(row)
+			q8, loaded := !refused[j-lo], false
+			for i := r0; i < r1; {
+				if done && quantized[i] {
+					i++
+					continue
+				}
+				if q8 && four[i] && i+4 <= r1 {
+					if q8 = rd.DotQ8x4(acts, i, &out); q8 {
+						for r, s := range out {
+							if bias != nil {
+								s += bias[j]
+							}
+							y[(i+r)*n+j] = s
+						}
+						i += 4
+						continue
+					}
+				}
+				var s float32
+				if q8 && quantized[i] {
+					s, q8 = rd.DotQ8(acts.Row(i))
+				}
+				if !q8 || !quantized[i] {
+					if !loaded {
+						rd.Load(row, rows)
+						loaded = true
+					}
+					s = rd.Dot(x[i*k : (i+1)*k])
+				}
+				if bias != nil {
+					s += bias[j]
+				}
+				y[i*n+j] = s
+				i++
+			}
+			refused[j-lo] = !q8
+		}
+	}
+}
+
+// A taskPool keeps task structs between calls. put clears the struct, so
+// that a kept one holds no buffer.
+type taskPool[T any] struct{ p sync.Pool }
+
+func (tp *taskPool[T]) get() *T {
+	if t, _ := tp.p.Get().(*T); t != nil {
+		return t
+	}
+	return new(T)
+}
+
+func (tp *taskPool[T]) put(t *T) {
+	var zero T
+	*t = zero
+	tp.p.Put(t)
+}
+
+// A bufPool keeps scratch slices between calls. get returns one of n
+// elements, not cleared; put gives it back.
+type bufPool[T any] struct{ p sync.Pool }
+
+type buf[T any] struct{ v []T }
+
+func (bp *bufPool[T]) get(n int) *buf[T] {
+	b, _ := bp.p.Get().(*buf[T])
+	if b == nil {
+		b = &buf[T]{}
+	}
+	if cap(b.v) < n {
+		b.v = make([]T, n)
+	}
+	b.v = b.v[:n]
+	return b
+}
+
+func (bp *bufPool[T]) put(b *buf[T]) { bp.p.Put(b) }
+
+var (
+	bools   bufPool[bool]
+	f32Bufs bufPool[float32]
+	intBufs bufPool[int]
+)
 
 // a8RowBlock returns the number of rows of activations of length k that
 // linearA8 multiplies by each piece of weight rows at a time: as many as
@@ -414,7 +517,7 @@ func linearA8Tiles(acts *kernels.Q8Batch, quantized []bool, w *matrixRows, bias,
 	defer tileActs.Put(ta)
 	ta.Reset(acts, quantized)
 	parallel(ta.Groups(), ta.SetGroups)
-	tiled := make([]bool, n/kernels.TileRows)
+	tiled := make([]bool, n/kernels.TileRows) // only for prompts: rows >= kernels.TileMinRows
 	parallel(len(tiled), func(lo, hi int) {
 		td := tileDots.Get().(*kernels.TileDot)
 		defer tileDots.Put(td)
@@ -432,7 +535,7 @@ func linearA8Tiles(acts *kernels.Q8Batch, quantized []bool, w *matrixRows, bias,
 	return tiled
 }
 
-func fastRMSNorm(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastRMSNorm(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	a, err := readAttrs(list, "axis", "epsilon")
 	if err != nil {
 		return nil, false, err
@@ -462,11 +565,11 @@ func fastRMSNorm(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([
 		scale = f32View(in[1])
 	}
 	if n == 0 {
-		return []*ref.Tensor{x}, true, nil
+		return al.one(x), true, nil
 	}
 	xv := f32View(x)
-	v := make([]float32, len(xv))
-	parallel(len(v)/n, func(lo, hi int) {
+	v := al.f32(len(xv), false)
+	parallelWork(len(v)/n, 2*len(v), func(lo, hi int) {
 		for i := lo * n; i < hi*n; i += n {
 			src, row := xv[i:i+n], v[i:i+n]
 			var ss float64
@@ -482,20 +585,20 @@ func fastRMSNorm(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([
 			}
 		}
 	})
-	return []*ref.Tensor{f32Tensor(x.Shape, v)}, true, nil
+	return al.one(al.f32Tensor(x.Shape, v)), true, nil
 }
 
-func fastSwiglu(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastSwiglu(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) != 2 || in[0].DType != mim.F32 || in[1].DType != mim.F32 ||
 		!sameInts(in[0].Shape, in[1].Shape) {
 		return nil, false, nil
 	}
 	x, b := f32View(in[0]), f32View(in[1])
-	a := make([]float32, len(x))
-	parallel(len(a), func(lo, hi int) {
+	a := al.f32(len(x), false)
+	parallelWork(len(a), 4*len(a), func(lo, hi int) {
 		kernels.SiluMulF32(x[lo:hi], b[lo:hi], a[lo:hi])
 	})
-	return []*ref.Tensor{f32Tensor(in[0].Shape, a)}, true, nil
+	return al.one(al.f32Tensor(in[0].Shape, a)), true, nil
 }
 
 func position(t *ref.Tensor, i int) float64 {
@@ -505,16 +608,16 @@ func position(t *ref.Tensor, i int) float64 {
 	return float64(int64(binary.LittleEndian.Uint64(t.Data[8*i:])))
 }
 
-func fastRope(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
-	return ropeFast(list, in, false)
+func fastRope(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+	return ropeFast(al, list, in, false)
 }
 
-func fastRopeV2(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
-	return ropeFast(list, in, true)
+func fastRopeV2(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+	return ropeFast(al, list, in, true)
 }
 
 // ropeFast computes rope.v1, or rope.v2 if v2 is set, for f32 x.
-func ropeFast(list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Tensor, bool, error) {
+func ropeFast(al *arena, list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Tensor, bool, error) {
 	if err := checkRope(in, v2); err != nil {
 		return nil, false, err
 	}
@@ -527,17 +630,19 @@ func ropeFast(list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Tensor, bool, 
 	if v2 {
 		v2in = in
 	}
-	p, err := readRope(list, D, v2in)
+	p, err := al.rope(list, D, v2in)
 	if err != nil {
 		return nil, false, err
 	}
 	h := p.rotary / 2
 	xv := f32View(x)
-	v := make([]float32, len(xv))
+	v := al.f32(len(xv), false)
 	// Each piece takes positions (b, t), computes their angles once and
 	// rotates the rows of every head there.
-	parallel(B*T, func(lo, hi int) {
-		cs := make([]float32, 2*h)
+	parallelWork(B*T, 4*len(v), func(lo, hi int) {
+		cb := f32Bufs.get(2 * h)
+		defer f32Bufs.put(cb)
+		cs := cb.v
 		for bt := lo; bt < hi; bt++ {
 			b, t := bt/T, bt%T
 			pb := 0
@@ -567,20 +672,20 @@ func ropeFast(list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Tensor, bool, 
 			}
 		}
 	})
-	return []*ref.Tensor{f32Tensor(x.Shape, v)}, true, nil
+	return al.one(al.f32Tensor(x.Shape, v)), true, nil
 }
 
-func fastAttention(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) ([]*ref.Tensor, bool, error) {
-	return attentionFast("attention.v1", list, in)
+func fastAttention(al *arena, list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) ([]*ref.Tensor, bool, error) {
+	return attentionFast(al, "attention.v1", list, in)
 }
 
-func fastAttentionV2(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) ([]*ref.Tensor, bool, error) {
-	return attentionFast("attention.v2", list, in)
+func fastAttentionV2(al *arena, list []mim.Attr, in []*ref.Tensor, dts []mim.DType, shapes [][]int) ([]*ref.Tensor, bool, error) {
+	return attentionFast(al, "attention.v2", list, in)
 }
 
 // attentionFast computes attention.v1 or v2 (name) for f32 queries, with
 // keys and values in f32 or f16 (or, for v2, bf16, converted first).
-func attentionFast(name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tensor, bool, error) {
+func attentionFast(al *arena, name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tensor, bool, error) {
 	p, err := readAttention(name, list, in)
 	if err != nil {
 		return nil, false, err
@@ -595,14 +700,15 @@ func attentionFast(name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tenso
 		return nil, false, nil
 	}
 	var mask *ref.Tensor
-	var mst []int
+	var mstBuf [4]int
+	mst := mstBuf[:0]
 	if len(in) == 4 {
 		mask = in[3]
 		if mask.DType != mim.Bool && mask.DType != mim.F32 {
 			return nil, false, nil
 		}
 		// Broadcast strides: 0 on size-1 axes.
-		mst = make([]int, 4)
+		mst = mstBuf[:]
 		acc := 1
 		for i := 3; i >= 0; i-- {
 			if mask.Shape[i] != 1 {
@@ -615,7 +721,7 @@ func attentionFast(name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tenso
 	Hkv, Tk, Dv := k.Shape[1], k.Shape[2], v.Shape[3]
 	G := Hq / Hkv
 	qv := f32View(q)
-	out := make([]float32, B*Hq*Tq*Dv)
+	out := al.f32(B*Hq*Tq*Dv, false)
 	scale := float32(p.scale)
 	// ends holds, for each query row, the end of its visible keys: keys
 	// past the last one a boolean mask allows, or past the causal limit,
@@ -625,7 +731,9 @@ func attentionFast(name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tenso
 	// sequences, the keys of the sequences before are hidden.
 	var ends, starts []int
 	if mask != nil && mask.DType == mim.Bool && mst[3] == 1 {
-		ends, starts = make([]int, B*Hq*Tq), make([]int, B*Hq*Tq)
+		eb := intBufs.get(2 * B * Hq * Tq)
+		defer intBufs.put(eb)
+		ends, starts = eb.v[:B*Hq*Tq], eb.v[B*Hq*Tq:]
 		for b := 0; b < B; b++ {
 			for h := 0; h < Hq; h++ {
 				for i := 0; i < Tq; i++ {
@@ -651,86 +759,118 @@ func attentionFast(name string, list []mim.Attr, in []*ref.Tensor) ([]*ref.Tenso
 	// vector reports whether rows can go through attendRow: with no mask
 	// or a boolean one whose rows lie in order.
 	vector := mask == nil || ends != nil
-	maskRow := func(b, h, i, end int) []byte {
-		if mask == nil {
-			return nil
-		}
-		return mask.Data[b*mst[0]+h*mst[1]+i*mst[2]:][:end]
+	t := attnTasks.get()
+	defer attnTasks.put(t)
+	*t = attnTask{qv: qv, out: out, kr: kr, vr: vr, mask: mask, mst: mstBuf, ends: ends, starts: starts,
+		vector: vector, causal: p.causal, scale: scale, Hq: Hq, Tq: Tq, D: D, Hkv: Hkv, Tk: Tk, Dv: Dv, G: G}
+	parallelTask(B*Hq, t)
+	oshape := [4]int{B, Hq, Tq, Dv}
+	return al.one(al.f32Tensor(oshape[:], out)), true, nil
+}
+
+// attnTask is the work of attentionFast over the query heads, held in a
+// reused struct so that a call allocates nothing.
+type attnTask struct {
+	qv, out                   []float32
+	kr, vr                    kvRows
+	mask                      *ref.Tensor
+	mst                       [4]int
+	ends, starts              []int
+	vector, causal            bool
+	scale                     float32
+	Hq, Tq, D, Hkv, Tk, Dv, G int
+}
+
+var attnTasks taskPool[attnTask]
+
+// maskRow returns the first end entries of the mask row of query i of
+// batch b and head h, or nil without a mask.
+func (t *attnTask) maskRow(b, h, i, end int) []byte {
+	if t.mask == nil {
+		return nil
 	}
-	parallel(B*Hq, func(lo, hi int) {
-		sc := make([]float32, Tk)
-		acc := make([]float32, Dv)
-		kbuf, vbuf := make([]float32, D), make([]float32, Dv)
-		for bh := lo; bh < hi; bh++ {
-			b, h := bh/Hq, bh%Hq
-			kvh := b*Hkv + h/G
-			kb := kr.sub(kvh*Tk, Tk)
-			vb := vr.sub(kvh*Tk, Tk)
-			for i := 0; i < Tq; i++ {
-				qi := qv[(bh*Tq+i)*D:][:D]
-				end, st := Tk, 0
-				if ends != nil {
-					end, st = ends[bh*Tq+i], starts[bh*Tq+i]
+	return t.mask.Data[b*t.mst[0]+h*t.mst[1]+i*t.mst[2]:][:end]
+}
+
+// piece computes the heads lo to hi-1, over the batch.
+func (t *attnTask) piece(lo, hi int) {
+	qv, out, kr, vr, mask, mst := t.qv, t.out, t.kr, t.vr, t.mask, t.mst
+	ends, starts, vector, scale := t.ends, t.starts, t.vector, t.scale
+	Hq, Tq, D, Tk, Dv, G := t.Hq, t.Tq, t.D, t.Tk, t.Dv, t.G
+	Hkv := t.Hkv
+	p := struct{ causal bool }{t.causal} // as attentionFast's p
+	sb := f32Bufs.get(Tk + 2*Dv + D)
+	defer f32Bufs.put(sb)
+	sc, acc := sb.v[:Tk], sb.v[Tk:Tk+Dv]
+	kbuf, vbuf := sb.v[Tk+Dv:Tk+Dv+D], sb.v[Tk+Dv+D:]
+	for bh := lo; bh < hi; bh++ {
+		b, h := bh/Hq, bh%Hq
+		kvh := b*Hkv + h/G
+		kb := kr.sub(kvh*Tk, Tk)
+		vb := vr.sub(kvh*Tk, Tk)
+		for i := 0; i < Tq; i++ {
+			qi := qv[(bh*Tq+i)*D:][:D]
+			end, st := Tk, 0
+			if ends != nil {
+				end, st = ends[bh*Tq+i], starts[bh*Tq+i]
+			}
+			if p.causal {
+				end = max(0, min(end, i+(Tk-Tq)+1))
+			}
+			o := out[(bh*Tq+i)*Dv:][:Dv]
+			if vector && st < end {
+				var m []byte
+				if mask != nil {
+					m = t.maskRow(b, h, i, end)[st:]
 				}
-				if p.causal {
-					end = max(0, min(end, i+(Tk-Tq)+1))
-				}
-				o := out[(bh*Tq+i)*Dv:][:Dv]
-				if vector && st < end {
-					var m []byte
-					if mask != nil {
-						m = maskRow(b, h, i, end)[st:]
-					}
-					if attendRow(qi, kb.sub(st, end-st), vb.sub(st, end-st), scale, m, sc[:end-st], acc, o) {
-						continue
-					}
-				}
-				sc := sc[:end]
-				mx := float32(math.Inf(-1))
-				for j := 0; j < end; j++ {
-					s := float32(math.Inf(-1))
-					allowed := !p.causal || j <= i+(Tk-Tq)
-					var add float32
-					if mask != nil {
-						mi := b*mst[0] + h*mst[1] + i*mst[2] + j*mst[3]
-						if mask.DType == mim.Bool {
-							allowed = allowed && mask.Data[mi] != 0
-						} else {
-							add = math.Float32frombits(binary.LittleEndian.Uint32(mask.Data[4*mi:]))
-						}
-					}
-					if allowed {
-						s = kernels.DotF32(qi, kb.row(j, kbuf))*scale + add
-					}
-					sc[j] = s
-					if s > mx || s != s {
-						mx = s
-					}
-				}
-				var sum float32
-				for j := range sc {
-					if math.IsInf(float64(sc[j]), -1) && !math.IsInf(float64(mx), -1) {
-						sc[j] = 0 // exp(-inf) without the call; most of a cache is masked
-						continue
-					}
-					e := float32(math.Exp(float64(sc[j] - mx)))
-					sc[j] = e
-					sum += e
-				}
-				clear(acc)
-				for j, e := range sc {
-					if e == 0 {
-						continue
-					}
-					kernels.AxpyF32(e, vb.row(j, vbuf), acc)
-				}
-				for d := range o {
-					o[d] = acc[d] / sum
+				if attendRow(qi, kb.sub(st, end-st), vb.sub(st, end-st), scale, m, sc[:end-st], acc, o) {
+					continue
 				}
 			}
+			sc := sc[:end]
+			mx := float32(math.Inf(-1))
+			for j := 0; j < end; j++ {
+				s := float32(math.Inf(-1))
+				allowed := !p.causal || j <= i+(Tk-Tq)
+				var add float32
+				if mask != nil {
+					mi := b*mst[0] + h*mst[1] + i*mst[2] + j*mst[3]
+					if mask.DType == mim.Bool {
+						allowed = allowed && mask.Data[mi] != 0
+					} else {
+						add = math.Float32frombits(binary.LittleEndian.Uint32(mask.Data[4*mi:]))
+					}
+				}
+				if allowed {
+					s = kernels.DotF32(qi, kb.row(j, kbuf))*scale + add
+				}
+				sc[j] = s
+				if s > mx || s != s {
+					mx = s
+				}
+			}
+			var sum float32
+			for j := range sc {
+				if math.IsInf(float64(sc[j]), -1) && !math.IsInf(float64(mx), -1) {
+					sc[j] = 0 // exp(-inf) without the call; most of a cache is masked
+					continue
+				}
+				e := float32(math.Exp(float64(sc[j] - mx)))
+				sc[j] = e
+				sum += e
+			}
+			clear(acc)
+			for j, e := range sc {
+				if e == 0 {
+					continue
+				}
+				kernels.AxpyF32(e, vb.row(j, vbuf), acc)
+			}
+			for d := range o {
+				o[d] = acc[d] / sum
+			}
 		}
-	})
-	return []*ref.Tensor{f32Tensor([]int{B, Hq, Tq, Dv}, out)}, true, nil
+	}
 }
 
 // attendRow computes one row of attention with the vector kernels: o gets
@@ -829,7 +969,7 @@ func (r kvRows) wsum(p, acc []float32) {
 	kernels.WeightedSumF32(p, r.f32, acc)
 }
 
-func fastEmbedding(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastEmbedding(al *arena, list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) != 2 || len(dts) != 1 || dts[0] != mim.F32 {
 		return nil, false, nil
 	}
@@ -842,7 +982,7 @@ func fastEmbedding(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int
 		return nil, false, nil
 	}
 	n := ids.NumElems()
-	y := make([]float32, n*m.k)
+	y := al.f32(n*m.k, true)
 	for i := 0; i < n; i++ {
 		id := int64(position(ids, i))
 		// Out-of-range rows are unspecified (spec/primitives.md 5.30); they
@@ -851,15 +991,16 @@ func fastEmbedding(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int
 			m.row(int(id), y[i*m.k:(i+1)*m.k])
 		}
 	}
-	shape := append(append([]int{}, ids.Shape...), m.k)
-	return []*ref.Tensor{f32Tensor(shape, y)}, true, nil
+	var sbuf [8]int
+	shape := append(append(sbuf[:0], ids.Shape...), m.k)
+	return al.one(al.f32Tensor(shape, y)), true, nil
 }
 
 // fastMatmul computes matmul.v1 of f32 matrices, batch dimensions
 // broadcast, summing each output element in float64 and rounding once:
 // within the composite's tolerance, K u sum |a b|. A NaN result is the
 // reference's NaN.
-func fastMatmul(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastMatmul(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(list) != 0 || len(in) != 2 || in[0].DType != mim.F32 || in[1].DType != mim.F32 {
 		return nil, false, nil
 	}
@@ -868,9 +1009,9 @@ func fastMatmul(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]
 		return nil, false, nil
 	}
 	av, bv := f32View(in[0]), f32View(in[1])
-	y := make([]float32, mm.batch*mm.m*mm.n)
+	y := al.f32(mm.batch*mm.m*mm.n, false)
 	parallelWork(mm.batch*mm.m, mm.batch*mm.m*mm.n*mm.k/4, func(lo, hi int) { mm.rows(y, av, bv, lo, hi) })
-	return []*ref.Tensor{f32Tensor(mm.shape, y)}, true, nil
+	return al.one(al.f32Tensor(mm.shape, y)), true, nil
 }
 
 // A matmul is the shape of a matmul.v1 of f32 tensors.
@@ -943,7 +1084,7 @@ func (mm *matmul) rows(y, av, bv []float32, lo, hi int) {
 	}
 }
 
-func fastSoftmax(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastSoftmax(al *arena, list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(in) != 1 || in[0].DType != mim.F32 {
 		return nil, false, nil
 	}
@@ -953,9 +1094,9 @@ func fastSoftmax(list []mim.Attr, in []*ref.Tensor, _ []mim.DType, _ [][]int) ([
 		return nil, false, err
 	}
 	xv := f32View(x)
-	y := make([]float32, len(xv))
+	y := al.f32(len(xv), false)
 	parallelWork(sm.outer*sm.inner, len(xv)*8, func(lo, hi int) { sm.rows(y, xv, lo, hi) })
-	return []*ref.Tensor{f32Tensor(x.Shape, y)}, true, nil
+	return al.one(al.f32Tensor(x.Shape, y)), true, nil
 }
 
 // A softmax is the shape of a softmax.v1 of an f32 tensor: rows of l

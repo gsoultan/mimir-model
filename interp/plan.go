@@ -869,7 +869,7 @@ func (c *compiler) call(oi int, op *mim.Op) error {
 		var err error
 		handled := false
 		if fast != nil {
-			res, handled, err = fast(attrs, args, dts, shapes)
+			res, handled, err = fast(nil, attrs, args, dts, shapes)
 		}
 		if err == nil && !handled {
 			res, err = fn(attrs, args, dts, shapes)

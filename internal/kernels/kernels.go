@@ -118,6 +118,16 @@ func NewRowDot(dt mim.DType, k int) *RowDot {
 	return &RowDot{dt: dt, k: k, rowBytes: int(uint64(k) / dt.BlockElems() * dt.BlockBytes())}
 }
 
+// Reset readies r for rows of k elements of dtype dt, as NewRowDot does,
+// keeping its scratch space.
+func (r *RowDot) Reset(dt mim.DType, k int) {
+	buf, tab := r.buf, r.tab
+	*r = RowDot{dt: dt, k: k, rowBytes: int(uint64(k) / dt.BlockElems() * dt.BlockBytes()), tab: tab[:0]}
+	if cap(buf) >= k {
+		r.buf = buf[:k]
+	}
+}
+
 // Load prepares row, the bytes of one row, for uses calls to Dot.
 func (r *RowDot) Load(row []byte, uses int) {
 	r.fused = Fused(r.dt) && uses <= DecodeOnce && r.k > 0

@@ -128,7 +128,7 @@ func layerNormV1(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) 
 
 // readAxes reads the axes attribute of a reduction composite.
 func readAxes(a attrs, r int) ([]int, error) {
-	v := a["axes"]
+	v := a.get("axes")
 	if v == nil || v.Type != mim.AttrInts {
 		return nil, fmt.Errorf("attribute \"axes\" must be ints")
 	}
@@ -188,7 +188,7 @@ func cumsumV1(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]
 	if err != nil {
 		return nil, err
 	}
-	if a["axis"] == nil {
+	if a.get("axis") == nil {
 		return nil, fmt.Errorf("cumsum.v1: attribute \"axis\" is required")
 	}
 	ax, err := axis(ax64, r)

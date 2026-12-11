@@ -55,7 +55,7 @@ func tanhBody(b *body, x *ref.Tensor) *ref.Tensor {
 
 // boolAttr reads a bool attribute, encoded as an int 0 or 1.
 func (a attrs) bool(key string, def bool) (bool, error) {
-	v := a[key]
+	v := a.get(key)
 	if v == nil {
 		return def, nil
 	}
@@ -257,7 +257,7 @@ func gegluV1(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]*
 		return nil, fmt.Errorf("geglu.v1 takes two float inputs of one dtype")
 	}
 	gelu := geluErfBody
-	if v := a["approximate"]; v != nil {
+	if v := a.get("approximate"); v != nil {
 		switch {
 		case v.Type == mim.AttrString && v.String == "tanh":
 			gelu = geluTanhBody
@@ -286,10 +286,9 @@ type ropeParams struct {
 // divides each by its entry of the optional freq_factors input, and scales
 // cos and sin by attn_factor too.
 func readRope(list []mim.Attr, d int, in []*ref.Tensor) (*ropeParams, error) {
-	known := []string{"theta", "rotary_dims", "interleaved", "yarn_factor",
-		"yarn_original_context", "yarn_beta_fast", "yarn_beta_slow", "yarn_attn_factor"}
-	if in != nil {
-		known = append(known, "freq_scale", "attn_factor")
+	known := ropeV2Attrs[:]
+	if in == nil {
+		known = known[:len(known)-2]
 	}
 	a, err := readAttrs(list, known...)
 	if err != nil {
@@ -468,6 +467,12 @@ func ropeBody(list []mim.Attr, in []*ref.Tensor, v2 bool) ([]*ref.Tensor, error)
 	return []*ref.Tensor{b.cast(y, x0.DType)}, b.err
 }
 
+// ropeV2Attrs are the attributes of rope.v2; rope.v1 has all but the last
+// two.
+var ropeV2Attrs = [...]string{"theta", "rotary_dims", "interleaved", "yarn_factor",
+	"yarn_original_context", "yarn_beta_fast", "yarn_beta_slow", "yarn_attn_factor",
+	"freq_scale", "attn_factor"}
+
 // attnParams are the attributes of attention.v1 and v2.
 type attnParams struct {
 	scale   float64
@@ -479,13 +484,13 @@ type attnParams struct {
 // readAttention checks the inputs and reads the attributes of name,
 // attention.v1 or attention.v2. v2 takes keys and values of any float
 // dtype, each independently of q.
-func readAttention(name string, list []mim.Attr, in []*ref.Tensor) (*attnParams, error) {
+func readAttention(name string, list []mim.Attr, in []*ref.Tensor) (attnParams, error) {
 	a, err := readAttrs(list, "scale", "causal", "num_kv_heads", "softcap")
 	if err != nil {
-		return nil, err
+		return attnParams{}, err
 	}
 	if len(in) < 3 || len(in) > 4 {
-		return nil, fmt.Errorf("%s takes q, k, v and an optional mask (sinks are not supported by this executor)", name)
+		return attnParams{}, fmt.Errorf("%s takes q, k, v and an optional mask (sinks are not supported by this executor)", name)
 	}
 	q, k, v := in[0], in[1], in[2]
 	kvOK := k.DType == q.DType && v.DType == q.DType
@@ -493,37 +498,37 @@ func readAttention(name string, list []mim.Attr, in []*ref.Tensor) (*attnParams,
 		kvOK = isFloat(k.DType) && isFloat(v.DType)
 	}
 	if len(q.Shape) != 4 || len(k.Shape) != 4 || len(v.Shape) != 4 || !isFloat(q.DType) || !kvOK {
-		return nil, fmt.Errorf("%s: q %s%v, k %s%v, v %s%v", name, q.DType, q.Shape, k.DType, k.Shape, v.DType, v.Shape)
+		return attnParams{}, fmt.Errorf("%s: q %s%v, k %s%v, v %s%v", name, q.DType, q.Shape, k.DType, k.Shape, v.DType, v.Shape)
 	}
 	B, Hq, D := q.Shape[0], q.Shape[1], q.Shape[3]
-	p := &attnParams{}
+	p := attnParams{}
 	if p.scale, err = a.float("scale", 1/math.Sqrt(float64(D))); err != nil {
-		return nil, err
+		return attnParams{}, err
 	}
 	if p.causal, err = a.bool("causal", false); err != nil {
-		return nil, err
+		return attnParams{}, err
 	}
 	kv, err := a.int("num_kv_heads", int64(Hq))
 	if err != nil {
-		return nil, err
+		return attnParams{}, err
 	}
 	if p.softcap, err = a.float("softcap", 0); err != nil {
-		return nil, err
+		return attnParams{}, err
 	}
 	p.kvHeads = int(kv)
 	if kv <= 0 || int64(Hq)%kv != 0 || k.Shape[1] != p.kvHeads || v.Shape[1] != p.kvHeads ||
 		k.Shape[0] != B || v.Shape[0] != B || k.Shape[3] != D || v.Shape[2] != k.Shape[2] {
-		return nil, fmt.Errorf("%s: q %v, k %v, v %v with num_kv_heads %d", name, q.Shape, k.Shape, v.Shape, kv)
+		return attnParams{}, fmt.Errorf("%s: q %v, k %v, v %v with num_kv_heads %d", name, q.Shape, k.Shape, v.Shape, kv)
 	}
 	if len(in) == 4 {
 		m := in[3]
 		want := []int{B, Hq, q.Shape[2], k.Shape[2]}
 		if len(m.Shape) != 4 || (m.DType != mim.Bool && !isFloat(m.DType)) {
-			return nil, fmt.Errorf("%s: mask %s%v", name, m.DType, m.Shape)
+			return attnParams{}, fmt.Errorf("%s: mask %s%v", name, m.DType, m.Shape)
 		}
 		for i := range want {
 			if m.Shape[i] != want[i] && m.Shape[i] != 1 {
-				return nil, fmt.Errorf("%s: mask %v does not broadcast to %v", name, m.Shape, want)
+				return attnParams{}, fmt.Errorf("%s: mask %v does not broadcast to %v", name, m.Shape, want)
 			}
 		}
 	}

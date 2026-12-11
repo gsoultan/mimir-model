@@ -58,7 +58,7 @@ type expected struct {
 	LlamaCppError float64  `json:"llama_cpp_max_diff"`
 }
 
-func loadExpected(t *testing.T, fixture string) *expected {
+func loadExpected(t testing.TB, fixture string) *expected {
 	t.Helper()
 	dir := filepath.Join("..", "..", "testdata", fixture)
 	b, err := os.ReadFile(filepath.Join(dir, "expected.json"))
@@ -94,11 +94,11 @@ func f32b64(t *testing.T, s string) []float32 {
 
 // importFixture converts the GGUF fixture with a graph, as
 // `mim-import -graph -ctx 64 -a8=false` does, and returns the output path.
-func importFixture(t *testing.T, e *expected) string {
+func importFixture(t testing.TB, e *expected) string {
 	return importFixtureWith(t, e, importer.LlamaOptions{Context: 64})
 }
 
-func importFixtureWith(t *testing.T, e *expected, o importer.LlamaOptions) string {
+func importFixtureWith(t testing.TB, e *expected, o importer.LlamaOptions) string {
 	t.Helper()
 	in := filepath.Join(e.dir, e.Model)
 	b, err := os.ReadFile(in)

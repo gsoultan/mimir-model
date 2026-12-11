@@ -75,7 +75,7 @@ func checkFast(t *testing.T, key string, attrs []mim.Attr, in []*ref.Tensor, tol
 	if err != nil {
 		t.Fatalf("%s body: %v", key, err)
 	}
-	got, handled, err := fastPaths[key](attrs, in, []mim.DType{mim.F32}, nil)
+	got, handled, err := fastPaths[key](nil, attrs, in, []mim.DType{mim.F32}, nil)
 	if err != nil || !handled {
 		t.Fatalf("%s fast path: handled %v, %v", key, handled, err)
 	}
@@ -211,7 +211,7 @@ func TestFastPathsMatchBodies(t *testing.T) {
 		inf := float32(math.Inf(1))
 		y := f32t([]int{4, 3}, 1, float32(math.NaN()), 2, -inf, -inf, -inf, inf, 0, 1, -inf, 3, 4)
 		want, _ := stdlib["softmax.v1"](nil, []*ref.Tensor{y}, []mim.DType{mim.F32}, nil)
-		got, _, _ := fastPaths["softmax.v1"](nil, []*ref.Tensor{y}, []mim.DType{mim.F32}, nil)
+		got, _, _ := fastPaths["softmax.v1"](nil, nil, []*ref.Tensor{y}, []mim.DType{mim.F32}, nil)
 		g, w := f32View(got[0]), f32View(want[0])
 		for i := range w {
 			nan := g[i] != g[i] || w[i] != w[i]
@@ -375,7 +375,7 @@ func TestDequantMatmulA8RowsTogether(t *testing.T) {
 		}
 		w.Data[bad], w.Data[bad+1] = 0x00, 0x7C // +inf
 		in := []*ref.Tensor{x, w, randF32(rng, []int{n}, 1)}
-		all, handled, err := fastPaths["dequant_matmul_a8.v2"](attrs, in, []mim.DType{mim.F32}, nil)
+		all, handled, err := fastPaths["dequant_matmul_a8.v2"](nil, attrs, in, []mim.DType{mim.F32}, nil)
 		if err != nil || !handled {
 			t.Fatalf("%s: handled %v, %v", dt, handled, err)
 		}
@@ -383,7 +383,7 @@ func TestDequantMatmulA8RowsTogether(t *testing.T) {
 		xv := f32Values(x)
 		for i := range rows {
 			xi := f32Tensor([]int{1, k}, xv[i*k:(i+1)*k])
-			one, _, err := fastPaths["dequant_matmul_a8.v2"](attrs, []*ref.Tensor{xi, w, in[2]}, []mim.DType{mim.F32}, nil)
+			one, _, err := fastPaths["dequant_matmul_a8.v2"](nil, attrs, []*ref.Tensor{xi, w, in[2]}, []mim.DType{mim.F32}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -433,7 +433,7 @@ func TestDequantMatmulA8(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, handled, err := fastPaths[c.name](c.attrs, in, []mim.DType{mim.F32}, nil)
+			got, handled, err := fastPaths[c.name](nil, c.attrs, in, []mim.DType{mim.F32}, nil)
 			if err != nil || !handled {
 				t.Fatalf("%s %s: handled %v, %v", c.name, w.DType, handled, err)
 			}
@@ -465,7 +465,7 @@ func TestDequantMatmulA8(t *testing.T) {
 		if _, err := stdlib["dequant_matmul_a8.v2"](bad, in, []mim.DType{mim.F32}, nil); err == nil {
 			t.Errorf("body accepted %v", bad)
 		}
-		if _, _, err := fastPaths["dequant_matmul_a8.v2"](bad, in, []mim.DType{mim.F32}, nil); err == nil {
+		if _, _, err := fastPaths["dequant_matmul_a8.v2"](nil, bad, in, []mim.DType{mim.F32}, nil); err == nil {
 			t.Errorf("fast path accepted %v", bad)
 		}
 	}
@@ -502,7 +502,7 @@ func TestFastSigmoidTanh(t *testing.T) {
 		{"silu.v1", func(x float64) float64 { return x / (1 + math.Exp(-x)) },
 			func(x float64) float64 { return (20 + 2*math.Abs(x)) * u * math.Abs(x/(1+math.Exp(-x))) }},
 	} {
-		got, handled, err := fastPaths[tc.key](nil, []*ref.Tensor{x}, []mim.DType{mim.F32}, nil)
+		got, handled, err := fastPaths[tc.key](nil, nil, []*ref.Tensor{x}, []mim.DType{mim.F32}, nil)
 		if err != nil || !handled {
 			t.Fatalf("%s: handled %v, %v", tc.key, handled, err)
 		}

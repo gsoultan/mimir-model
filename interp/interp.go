@@ -27,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -85,6 +86,7 @@ type Program struct {
 	plans       sync.Map               // a binding of the symbolic dimensions to its *planSlot
 	planKeys    atomic.Int32           // the bindings in plans
 	static      [][]int                // each value's shape when it has no symbolic dimension, by value id
+	fixedByID   []*ref.Tensor          // fixed by value id, nil for the other values: a run's top scope to start from
 	calls       map[*mim.Op]*callSite  // the call ops of every subgraph, resolved
 }
 
@@ -192,8 +194,10 @@ func New(g *mim.Graph, tensor func(uint32) (*ref.Tensor, error)) (*Program, erro
 		}
 	}
 	p.isFixed = map[*ref.Tensor]bool{}
-	for _, t := range p.fixed {
+	p.fixedByID = make([]*ref.Tensor, len(g.Values))
+	for id, t := range p.fixed {
 		p.isFixed[t] = true
+		p.fixedByID[id] = t
 	}
 	for _, c := range g.Composites {
 		key := fmt.Sprintf("%s.v%d", c.Name, c.Version)
@@ -268,6 +272,12 @@ type Session struct {
 	// and nothing else refers to, which an in-place scatter may modify.
 	owned map[uint32]bool
 	err   error // why the session could not start; every Run returns it
+
+	// spare is the state of the session's last run, which the next one
+	// reuses rather than allocating its own: its top scope, its shapes
+	// and scratch lists. A run takes it, so runs of one session that
+	// overlap each get their own.
+	spare atomic.Pointer[run]
 }
 
 // maxBytes returns the byte budget of p's sessions, or -1 for none.
@@ -360,13 +370,22 @@ func (s *Session) Variable(name string) (*ref.Tensor, bool) {
 
 // run is the state of one Run call.
 type run struct {
-	ctx   context.Context
-	p     *Program
-	s     *Session
-	sym   []int  // bound size of each symbolic dimension, -1 when unbound
-	undo  []undo // bytes of owned variables overwritten in place
-	live  int64  // bytes of the main graph's computed values still held
-	alloc *arena // buffers of the main graph's values on the fast paths; nil elsewhere
+	ctx     context.Context
+	p       *Program
+	s       *Session
+	sym     []int  // bound size of each symbolic dimension, -1 when unbound
+	undo    []undo // bytes of owned variables overwritten in place
+	undoBuf []byte // the old bytes of undo
+	live    int64  // bytes of the main graph's computed values still held
+	alloc   *arena // buffers of the main graph's values on the fast paths; nil elsewhere
+
+	// Kept from run to run of a session (Session.spare).
+	top      scope   // the main graph's scope, by value id
+	shapes   [][]int // the shapes of values with symbolic dimensions, by value id, for shapeSym
+	shapeSym []int   // the binding shapes holds shapes for
+	args     []*ref.Tensor
+	outDTs   []mim.DType
+	outShape [][]int
 }
 
 // reserve checks that a value of dtype dt and the given shape fits in the
@@ -388,19 +407,51 @@ func (r *run) reserve(dt mim.DType, shape []int) error {
 }
 
 // scope maps value ids to tensors; a subgraph's scope sees its parent's
-// values (spec/primitives.md section 6.4).
+// values (spec/primitives.md section 6.4). The main graph's scope holds
+// them in a slice by value id (byID), the others in a map.
 type scope struct {
 	vals   map[uint32]*ref.Tensor
+	byID   []*ref.Tensor
 	parent *scope
 }
 
 func (s *scope) get(id uint32) (*ref.Tensor, bool) {
 	for ; s != nil; s = s.parent {
-		if t, ok := s.vals[id]; ok {
+		if t, ok := s.own(id); ok {
 			return t, true
 		}
 	}
 	return nil, false
+}
+
+// own returns the value of id in s itself, not its parents.
+func (s *scope) own(id uint32) (*ref.Tensor, bool) {
+	if s.vals == nil {
+		if int(id) < len(s.byID) && s.byID[id] != nil {
+			return s.byID[id], true
+		}
+		return nil, false
+	}
+	t, ok := s.vals[id]
+	return t, ok
+}
+
+func (s *scope) set(id uint32, t *ref.Tensor) {
+	if s.vals == nil {
+		s.byID[id] = t
+		return
+	}
+	s.vals[id] = t
+}
+
+func (s *scope) del(id uint32) {
+	if s.vals == nil {
+		if int(id) < len(s.byID) {
+			s.byID[id] = nil
+		}
+		return
+	}
+	delete(s.vals, id)
 }
 
 // Run executes the main graph once. inputs maps the names of the main
@@ -413,15 +464,60 @@ func (s *Session) Run(inputs map[string]*ref.Tensor) (map[string]*ref.Tensor, er
 // RunContext is Run, stopping with ctx's error once ctx is done. It looks
 // before each op and each while iteration, so a run stops within one op of
 // being cancelled; as for any failed run, no variable changes.
-func (s *Session) RunContext(ctx context.Context, inputs map[string]*ref.Tensor) (out map[string]*ref.Tensor, err error) {
+func (s *Session) RunContext(ctx context.Context, inputs map[string]*ref.Tensor) (map[string]*ref.Tensor, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	if err := ctx.Err(); err != nil {
+	main := s.p.g.Main()
+	in := make([]*ref.Tensor, len(main.Inputs))
+	used := 0
+	for i, id := range main.Inputs {
+		name := s.p.g.Values[id].Name
+		t, ok := inputs[name]
+		if !ok || t == nil {
+			return nil, fmt.Errorf("missing input %q", name)
+		}
+		in[i] = t
+		used++
+	}
+	if used != len(inputs) {
+		return nil, fmt.Errorf("%d inputs given, the graph takes %d", len(inputs), used)
+	}
+	outs := make([]*ref.Tensor, len(main.Outputs))
+	if err := s.RunInto(ctx, in, outs); err != nil {
 		return nil, err
 	}
+	out := make(map[string]*ref.Tensor, len(outs))
+	for i, id := range main.Outputs {
+		out[s.p.g.Values[id].Name] = outs[i]
+	}
+	return out, nil
+}
+
+// RunInto is RunContext with the main graph's inputs and outputs in the
+// order the graph lists them: inputs holds one tensor for each input, and
+// outputs, which must have room for one tensor for each output, receives
+// the results. A session's runs after the first reuse its working memory,
+// so that a forward pass of a language model through RunInto allocates
+// next to nothing.
+func (s *Session) RunInto(ctx context.Context, inputs, outputs []*ref.Tensor) (err error) {
+	if s.err != nil {
+		return s.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	g := s.p.g
-	r := &run{ctx: ctx, p: s.p, s: s, sym: make([]int, len(g.SymDims))}
+	main := g.Main()
+	if len(inputs) != len(main.Inputs) {
+		return fmt.Errorf("%d inputs given, the graph takes %d", len(inputs), len(main.Inputs))
+	}
+	if len(outputs) < len(main.Outputs) {
+		return fmt.Errorf("room for %d outputs, the graph has %d", len(outputs), len(main.Outputs))
+	}
+	r := s.takeRun()
+	r.ctx = ctx
+	defer s.putRun(r)
 	defer func() {
 		if err != nil {
 			for i := len(r.undo) - 1; i >= 0; i-- {
@@ -435,12 +531,9 @@ func (s *Session) RunContext(ctx context.Context, inputs map[string]*ref.Tensor)
 	// variable.
 	defer func() {
 		if p := recover(); p != nil {
-			out, err = nil, fmt.Errorf("interp: %v", p)
+			err = fmt.Errorf("interp: %v", p)
 		}
 	}()
-	for i := range r.sym {
-		r.sym[i] = -1
-	}
 	if s.p.FastPaths {
 		a, _ := s.p.arenas.Get().(*arena)
 		if a == nil {
@@ -453,74 +546,103 @@ func (s *Session) RunContext(ctx context.Context, inputs map[string]*ref.Tensor)
 			s.p.arenas.Put(a)
 		}()
 	}
-	top := &scope{vals: map[uint32]*ref.Tensor{}}
-	for id, t := range s.p.fixed {
-		top.vals[id] = t
-	}
+	top := &r.top
 	for id, t := range s.vars {
-		top.vals[id] = t
+		top.set(id, t)
 		// A variable with a symbolic dimension binds it from its value.
 		if err := r.bind(g.Values[id], t); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	main := g.Main()
-	used := 0
-	for _, id := range main.Inputs {
+	for i, id := range main.Inputs {
 		v := g.Values[id]
-		t, ok := inputs[v.Name]
-		if !ok || t == nil {
-			return nil, fmt.Errorf("missing input %q", v.Name)
+		t := inputs[i]
+		if t == nil {
+			return fmt.Errorf("missing input %q", v.Name)
 		}
-		used++
 		if err := t.Validate(); err != nil {
-			return nil, fmt.Errorf("input %q: %w", v.Name, err)
+			return fmt.Errorf("input %q: %w", v.Name, err)
 		}
 		if err := r.bind(v, t); err != nil {
-			return nil, err
+			return err
 		}
-		top.vals[id] = t
+		top.set(id, t)
 	}
-	if used != len(inputs) {
-		return nil, fmt.Errorf("%d inputs given, the graph takes %d", len(inputs), used)
+	if !slices.Equal(r.sym, r.shapeSym) {
+		clear(r.shapes)
+		r.shapeSym = append(r.shapeSym[:0], r.sym...)
 	}
 	if pl := s.p.planFor(r.sym); pl != nil {
 		defer s.p.release(r.sym, pl)
 		in := make([]*ref.Tensor, len(main.Inputs))
 		for i, id := range main.Inputs {
-			in[i] = top.vals[id]
+			in[i], _ = top.own(id)
 		}
-		return pl.run(ctx, in)
+		res, err := pl.run(ctx, in)
+		if err != nil {
+			return err
+		}
+		for i, id := range main.Outputs {
+			outputs[i] = res[g.Values[id].Name]
+		}
+		return nil
 	}
 	if err := r.exec(0, top); err != nil {
-		return nil, err
+		return err
 	}
-	out = map[string]*ref.Tensor{}
-	for _, id := range main.Outputs {
-		t, _ := top.get(id)
-		out[g.Values[id].Name] = t
-	}
-	next := map[uint32]*ref.Tensor{}
-	for id, t := range s.vars {
-		next[id] = t
-	}
+	// Every update is checked before any is made, so that the variables
+	// change all together or not at all.
 	for _, u := range g.Updates {
 		t, ok := top.get(u.Value)
 		if !ok {
-			return nil, fmt.Errorf("update value %d was not computed", u.Value)
+			return fmt.Errorf("update value %d was not computed", u.Value)
 		}
 		if err := r.check(g.Values[u.Variable], t); err != nil {
-			return nil, fmt.Errorf("update of %q: %w", g.Values[u.Variable].Name, err)
+			return fmt.Errorf("update of %q: %w", g.Values[u.Variable].Name, err)
 		}
-		next[u.Variable] = t
 	}
-	s.vars = next // the one atomic step
+	for i, id := range main.Outputs {
+		t, _ := top.get(id)
+		outputs[i] = r.alloc.keep(t)
+	}
+	for _, u := range g.Updates {
+		t, _ := top.get(u.Value)
+		s.vars[u.Variable] = r.alloc.keep(t)
+	}
 	// The scatters that may run in place made fresh tensors for their
 	// variables, or wrote into tensors the session already owned.
 	for _, v := range s.p.inplace {
 		s.owned[v] = true
 	}
-	return out, nil
+	return nil
+}
+
+// takeRun returns the session's spare run state, or a new one, ready for
+// a run.
+func (s *Session) takeRun() *run {
+	g := s.p.g
+	r := s.spare.Swap(nil)
+	if r == nil {
+		r = &run{p: s.p, s: s}
+		r.top.byID = slices.Clone(s.p.fixedByID)
+		r.shapes = make([][]int, len(g.Values))
+	}
+	r.sym = slices.Grow(r.sym[:0], len(g.SymDims))[:len(g.SymDims)]
+	for i := range r.sym {
+		r.sym[i] = -1
+	}
+	r.undo, r.undoBuf, r.live = r.undo[:0], r.undoBuf[:0], 0
+	return r
+}
+
+// putRun keeps r for the session's next run, letting go of every tensor
+// it refers to but the fixed ones.
+func (s *Session) putRun(r *run) {
+	copy(r.top.byID, s.p.fixedByID)
+	clear(r.undo)
+	clear(r.args)
+	r.ctx, r.alloc = nil, nil
+	s.spare.Store(r)
 }
 
 // bind checks t against the declared type of v, binding v's symbolic
@@ -572,11 +694,20 @@ func (r *run) shape(v mim.Value) ([]int, error) {
 // shapeOf is shape for the value with the given id. The result of a value
 // with no symbolic dimension is the program's own: the caller must not
 // change it.
+// shapeOf returns the shape of value id in this run. The result is
+// shared: callers must not modify it.
 func (r *run) shapeOf(id uint32) ([]int, error) {
 	if s := r.p.static[id]; s != nil {
 		return s, nil
 	}
-	return r.shape(r.p.g.Values[id])
+	if int(id) < len(r.shapes) && r.shapes[id] != nil {
+		return r.shapes[id], nil
+	}
+	s, err := r.shape(r.p.g.Values[id])
+	if err == nil && int(id) < len(r.shapes) {
+		r.shapes[id] = s
+	}
+	return s, err
 }
 
 // check verifies that t has the declared dtype and resolved shape of v.
@@ -619,6 +750,10 @@ func (r *run) exec(si int, sc *scope) error {
 		defer func() { r.alloc = a }()
 	}
 	var buf []*ref.Tensor // the inputs of each op in turn
+	if si == 0 {
+		buf = r.args // the main graph runs once a run, so the list is kept
+		defer func() { r.args = buf }()
+	}
 	for oi := 0; oi < len(sg.Ops); oi++ {
 		if err := r.ctx.Err(); err != nil {
 			return err
@@ -670,7 +805,7 @@ func (r *run) exec(si int, sc *scope) error {
 			if err := r.check(g.Values[id], outs[k]); err != nil {
 				return fmt.Errorf("subgraph %d op %d (%s): %w", si, oi, op.Opcode, err)
 			}
-			sc.vals[id] = outs[k]
+			sc.set(id, outs[k])
 			if si == 0 {
 				r.live += int64(len(outs[k].Data))
 				r.alloc.retain(outs[k])
@@ -680,11 +815,11 @@ func (r *run) exec(si int, sc *scope) error {
 			for fi := first; fi <= oi; fi++ {
 				for _, id := range r.p.frees[fi] {
 					// Run inputs are dropped too, but were never counted.
-					if t, ok := sc.vals[id]; ok && g.Values[id].Kind != mim.KindInput {
+					if t, ok := sc.own(id); ok && g.Values[id].Kind != mim.KindInput {
 						r.live -= int64(len(t.Data))
 						r.alloc.release(t)
 					}
-					delete(sc.vals, id)
+					sc.del(id)
 				}
 			}
 		}
@@ -740,7 +875,7 @@ func (r *run) op(op *mim.Op, in []*ref.Tensor, sc *scope) ([]*ref.Tensor, error)
 	}
 	if r.p.FastPaths {
 		if t, ok := r.fastPrimitive(op, in, v.DType, shape); ok {
-			return []*ref.Tensor{t}, nil
+			return r.alloc.one(t), nil
 		}
 	}
 	t, err := ref.Eval(op.Opcode, op.Attrs, in, v.DType, shape)
@@ -851,8 +986,11 @@ func (r *run) call(op *mim.Op, in []*ref.Tensor, sc *scope) ([]*ref.Tensor, erro
 		return nil, fmt.Errorf("composite %s is not supported by this executor", key)
 	}
 	fast := r.p.FastPaths && fastPaths[key] != nil
-	shapes := make([][]int, len(op.Outputs))
-	dts := make([]mim.DType, len(op.Outputs))
+	// The composite's functions read these lists and keep none of them,
+	// so one pair serves every call.
+	shapes := slices.Grow(r.outShape[:0], len(op.Outputs))[:len(op.Outputs)]
+	dts := slices.Grow(r.outDTs[:0], len(op.Outputs))[:len(op.Outputs)]
+	r.outShape, r.outDTs = shapes, dts
 	for k, id := range op.Outputs {
 		v := r.p.g.Values[id]
 		s, err := r.shapeOf(id)
@@ -871,7 +1009,7 @@ func (r *run) call(op *mim.Op, in []*ref.Tensor, sc *scope) ([]*ref.Tensor, erro
 		}
 	}
 	if fast {
-		out, handled, err := fastPaths[key](cattrs, in, dts, shapes)
+		out, handled, err := fastPaths[key](r.alloc, cattrs, in, dts, shapes)
 		if err != nil || handled {
 			return out, err
 		}

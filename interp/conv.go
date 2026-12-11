@@ -46,7 +46,7 @@ func readConv(list []mim.Attr, in []*ref.Tensor, dts []mim.DType) (*convParams, 
 		return nil, fmt.Errorf("conv2d.v1: X %s%v and Wt %s%v", x.DType, x.Shape, w.DType, w.Shape)
 	}
 	ints := func(key string, n int, def ...int) ([]int, error) {
-		v := a[key]
+		v := a.get(key)
 		if v == nil {
 			return def, nil
 		}
@@ -180,7 +180,7 @@ func conv2dV1(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]
 // fastConv2d computes a float32 convolution directly, summing each output
 // element's receptive field in float64 and rounding once, which is well
 // within the composite's tolerance.
-func fastConv2d(list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
+func fastConv2d(al *arena, list []mim.Attr, in []*ref.Tensor, dts []mim.DType, _ [][]int) ([]*ref.Tensor, bool, error) {
 	if len(in) < 2 || in[0].DType != mim.F32 {
 		return nil, false, nil
 	}
