@@ -160,12 +160,31 @@ func (m *matrixRows) row(i int, dst []float32) {
 }
 
 // linearF32 computes x [rows, K] times w^T for w [N, K], plus bias.
-func linearF32(al *arena, x []float32, rows int, w *matrixRows, bias []float32) []float32 {
+func linearF32(al *arena, x []float32, rows int, w matrixRows, bias []float32) []float32 {
 	n, k := w.t.Shape[0], w.k
 	y := al.f32(rows*n, false)
-	parallelWork(n, rows*n*k/16, func(lo, hi int) { linearCols(y, x, rows, w, bias, lo, hi) })
+	if rows*n*k/16 < minParallelWork {
+		linearCols(y, x, rows, &w, bias, 0, n)
+		return y
+	}
+	t := linearTasks.get()
+	defer linearTasks.put(t)
+	*t = linearTask{y: y, x: x, rows: rows, w: w, bias: bias}
+	parallelTask(n, t)
 	return y
 }
+
+// linearTask is linearF32's work over the weight rows, held in a reused
+// struct.
+type linearTask struct {
+	y, x, bias []float32
+	rows       int
+	w          matrixRows
+}
+
+var linearTasks taskPool[linearTask]
+
+func (t *linearTask) piece(lo, hi int) { linearCols(t.y, t.x, t.rows, &t.w, t.bias, lo, hi) }
 
 // linearCols computes columns lo to hi-1 of y = x w^T + bias, y of
 // rows rows of the n rows of w.
@@ -202,7 +221,7 @@ func linearFast(al *arena, in []*ref.Tensor) ([]*ref.Tensor, bool) {
 		bias = f32View(in[2])
 	}
 	rows := x.NumElems() / m.k
-	y := linearF32(al, f32View(x), rows, &m, bias)
+	y := linearF32(al, f32View(x), rows, m, bias)
 	return al.one(al.f32Tensor(rowsShape(x.Shape, w.Shape[0]), y)), true
 }
 

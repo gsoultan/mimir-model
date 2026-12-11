@@ -166,7 +166,7 @@ func fastPermute(al *arena, op *mim.Op, in []*ref.Tensor, dt mim.DType, shape []
 	}
 	x := in[0]
 	var seenBuf [8]bool
-	seen := seenBuf[:0]
+	var seen []bool
 	if len(shape) > len(seenBuf) {
 		seen = make([]bool, len(shape))
 	} else {

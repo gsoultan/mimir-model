@@ -19,7 +19,8 @@ import (
 
 // BenchmarkDecodeStep times one generated token of the llama fixture, the
 // loop mim-run spends its time in once the prompt is read: one token in,
-// the logits out. The session is reset whenever the context fills.
+// the logits out, with the tensors reused as mim-run reuses them. The
+// session is reset whenever the context fills.
 func BenchmarkDecodeStep(b *testing.B) {
 	e := loadExpected(b, "llama")
 	m, err := load(importFixture(b, e), false)
@@ -27,25 +28,26 @@ func BenchmarkDecodeStep(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer m.f.Close()
-	s := m.prog.NewSession()
+	r := &runner{s: m.prog.NewSession()}
 	ids := e.PromptIDs
-	if _, err := step(s, ids, 0); err != nil {
+	if _, err := r.step(ids, 0); err != nil {
 		b.Fatal(err)
 	}
 	pos := len(ids)
+	one := []int32{1}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if pos >= m.context {
 			b.StopTimer()
-			s = m.prog.NewSession()
-			if _, err := step(s, ids, 0); err != nil {
+			r = &runner{s: m.prog.NewSession()}
+			if _, err := r.step(ids, 0); err != nil {
 				b.Fatal(err)
 			}
 			pos = len(ids)
 			b.StartTimer()
 		}
-		if _, err := step(s, []int32{1}, pos); err != nil {
+		if _, err := r.step(one, pos); err != nil {
 			b.Fatal(err)
 		}
 		pos++
@@ -67,5 +69,43 @@ func BenchmarkPrompt(b *testing.B) {
 		if _, err := step(s, e.PromptIDs, 0); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// TestDecodeAllocs checks that a generated token, run through a runner
+// that reuses its tensors, allocates next to nothing: the interpreter
+// takes its buffers, tensor headers and scratch space from memory it
+// keeps from step to step.
+func TestDecodeAllocs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("imports a fixture")
+	}
+	e := loadExpected(t, "llama")
+	m, err := load(importFixture(t, e), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.f.Close()
+	r := &runner{s: m.prog.NewSession()}
+	if _, err := r.step(e.PromptIDs, 0); err != nil {
+		t.Fatal(err)
+	}
+	pos := len(e.PromptIDs)
+	one := []int32{1}
+	for range 2 { // warm up the arena at this shape
+		if _, err := r.step(one, pos); err != nil {
+			t.Fatal(err)
+		}
+		pos++
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		if _, err := r.step(one, pos); err != nil {
+			t.Fatal(err)
+		}
+		pos++
+	})
+	t.Logf("%.1f allocations per token", allocs)
+	if allocs > 16 {
+		t.Fatalf("%.1f allocations per generated token, want at most 16", allocs)
 	}
 }

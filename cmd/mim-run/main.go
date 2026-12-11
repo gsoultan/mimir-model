@@ -274,7 +274,7 @@ func topIndices(dst []int, v []float32, k int) []int {
 	if k <= 0 {
 		return dst
 	}
-	top := dst[len(dst):len(dst)]
+	top := dst[len(dst):]
 	better := func(a, b int) bool { return v[a] > v[b] || v[a] == v[b] && a < b }
 	for i := range v {
 		if len(top) == k && !better(i, top[k-1]) {
