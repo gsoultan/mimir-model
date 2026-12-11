@@ -206,8 +206,10 @@ func BenchmarkParseManyTensors(b *testing.B) {
 	}
 }
 
-// TestParseAllocsFlat checks that Parse allocates the same few objects
-// whatever the number of tensors: checking a row allocates nothing.
+// TestParseAllocsFlat checks that Parse allocates a few objects whatever
+// the number of tensors: checking a row allocates nothing. The counts may
+// differ by one, since a toolchain can keep the one-entry span list of a
+// single tensor on the stack.
 func TestParseAllocsFlat(t *testing.T) {
 	allocs := func(n int) float64 {
 		data := manyTensorsFile(t, n)
@@ -218,7 +220,7 @@ func TestParseAllocsFlat(t *testing.T) {
 		})
 	}
 	one, many := allocs(1), allocs(512)
-	if many != one || one > 4 {
+	if one > 4 || many > 4 {
 		t.Fatalf("Parse allocates %v times for 1 tensor and %v for 512", one, many)
 	}
 }
