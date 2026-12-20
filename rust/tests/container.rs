@@ -412,3 +412,26 @@ fn mutations_never_panic() {
         touch(&base[..n]);
     }
 }
+
+/// Two sections large enough to be hashed on their own threads: a fault in
+/// either is found, and so is one in a small section beside them.
+#[test]
+fn large_sections_are_verified_in_parallel() {
+    let big = vec![7u8; 5 << 20];
+    let other = vec![9u8; 5 << 20];
+    let small = [1u8; 100];
+    let mut w = Writer::new();
+    w.data_alignment(4096);
+    w.add_tensor("big", DType::U8, &[5 << 20], &big).unwrap();
+    w.add_section(SectionKind(77), false, &other).unwrap();
+    w.add_section(SectionKind(78), false, &small).unwrap();
+    let base = w.to_vec().unwrap();
+    File::parse(&base).unwrap().verify_hashes().unwrap();
+    let f = File::parse(&base).unwrap();
+    for s in f.sections().iter() {
+        let mut b = base.clone();
+        b[(s.offset + s.length / 2) as usize] ^= 1;
+        let e = File::parse(&b).unwrap().verify_hashes().unwrap_err();
+        assert_eq!(e.code(), Code::HashMismatch, "section kind {}", s.kind.0);
+    }
+}

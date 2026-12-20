@@ -1,8 +1,8 @@
 //! # mim
 //!
 //! Reader and writer for [Mimir Model](https://github.com/gsoultan/mimir-model)
-//! (`.mim`) files, written from the spec with no dependencies and no
-//! `unsafe`. It is the Rust counterpart of the Go reference package and
+//! (`.mim`) files, written from the spec with no dependencies. The only `unsafe`
+//! is one small module that calls the CPU's SHA-256 instructions. It is the Rust counterpart of the Go reference package and
 //! reads and writes the same bytes.
 //!
 //! ```
@@ -26,7 +26,9 @@
 //! lookups, tensor data and metadata lookups borrow from the input and
 //! allocate nothing.
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied everywhere except `sha256_hw`, which opts in to reach
+// the CPU's SHA instructions and says why each use is sound.
+#![deny(unsafe_code)]
 
 mod bytes;
 mod dtype;
@@ -35,6 +37,7 @@ mod file;
 mod format;
 pub mod metadata;
 mod sha256;
+mod sha256_hw;
 mod writer;
 
 pub use dtype::{byte_size, DType};

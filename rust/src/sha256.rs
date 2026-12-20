@@ -1,7 +1,7 @@
 //! SHA-256 (FIPS 180-4), for section hashes. Written here so the crate has
 //! no dependencies; it is checked against the FIPS test vectors.
 
-const K: [u32; 64] = [
+pub(crate) const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
@@ -57,16 +57,11 @@ impl Sha256 {
                 return;
             }
             let block = self.buf;
-            compress(&mut self.h, &block);
+            compress_blocks(&mut self.h, &block);
             self.buf_len = 0;
         }
-        let mut chunks = data.chunks_exact(64);
-        for c in &mut chunks {
-            if let Some(block) = c.first_chunk::<64>() {
-                compress(&mut self.h, block);
-            }
-        }
-        let rest = chunks.remainder();
+        let (whole, rest) = data.split_at(data.len() - data.len() % 64);
+        compress_blocks(&mut self.h, whole);
         if let Some(dst) = self.buf.get_mut(..rest.len()) {
             dst.copy_from_slice(rest);
         }
@@ -104,6 +99,19 @@ impl Sha256 {
         let mut h = Sha256::new();
         h.update(data);
         h.finish()
+    }
+}
+
+/// Hashes whole 64-byte blocks: on the CPU's SHA instructions when it has
+/// them, otherwise with the portable rounds below.
+fn compress_blocks(h: &mut [u32; 8], blocks: &[u8]) {
+    if crate::sha256_hw::compress(h, blocks) {
+        return;
+    }
+    for c in blocks.chunks_exact(64) {
+        if let Some(block) = c.first_chunk::<64>() {
+            compress(h, block);
+        }
     }
 }
 
@@ -186,6 +194,31 @@ mod tests {
             hex(Sha256::digest(&million)),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    /// The hardware rounds, where the CPU has them, agree with the portable
+    /// ones on every block of a long pseudo-random input.
+    #[test]
+    fn hardware_matches_portable() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let data: Vec<u8> = (0..64 * 257)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        for blocks in [0usize, 1, 2, 3, 64, 257] {
+            let (mut hw, mut sw) = (super::H0, super::H0);
+            let part = &data[..64 * blocks];
+            for c in part.chunks_exact(64) {
+                super::compress(&mut sw, c.first_chunk::<64>().unwrap());
+            }
+            if crate::sha256_hw::compress(&mut hw, part) {
+                assert_eq!(hw, sw, "{blocks} blocks");
+            }
+        }
     }
 
     #[test]

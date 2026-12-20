@@ -601,31 +601,43 @@ impl<'a> File<'a> {
     }
 
     /// Checks every section that carries a hash. This reads every byte of
-    /// those sections, so [`File::parse`] does not do it. The sections are
-    /// hashed on separate threads.
+    /// those sections, so [`File::parse`] does not do it. Sections of 4 MiB
+    /// or more are hashed side by side on their own threads; smaller ones
+    /// are not worth a thread and are hashed on the caller's.
     pub fn verify_hashes(&self) -> Result<()> {
-        let bad: Vec<bool> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .sections()
+        const OWN_THREAD: u64 = 4 << 20;
+        let bad = |s: &Section| {
+            s.hash_alg == HashAlg::SHA256 && Sha256::digest(self.section_bytes(s)) != s.hash
+        };
+        let large = || {
+            self.sections()
                 .iter()
-                .map(|s| {
-                    let bytes = self.section_bytes(&s);
-                    scope.spawn(move || {
-                        s.hash_alg == HashAlg::SHA256 && Sha256::digest(bytes) != s.hash
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(true))
-                .collect()
-        });
-        for (s, bad) in self.sections().iter().zip(bad) {
-            if bad {
-                bail!(HashMismatch, "{} section", s.kind);
+                .filter(|s| s.hash_alg == HashAlg::SHA256 && s.length >= OWN_THREAD)
+        };
+        let mut failed: Option<Section> = None;
+        if large().count() > 1 {
+            failed = std::thread::scope(|scope| {
+                // Collected first, so every thread is running before any is joined.
+                let handles: Vec<_> = large().map(|s| (s, scope.spawn(move || bad(&s)))).collect();
+                handles
+                    .into_iter()
+                    .filter_map(|(s, h)| h.join().unwrap_or(true).then_some(s))
+                    .next()
+            });
+        }
+        let inline = large().count() <= 1;
+        for s in self.sections().iter() {
+            if failed.is_some() {
+                break;
+            }
+            if (inline || s.length < OWN_THREAD) && bad(&s) {
+                failed = Some(s);
             }
         }
-        Ok(())
+        match failed {
+            Some(s) => bail!(HashMismatch, "{} section", s.kind),
+            None => Ok(()),
+        }
     }
 }
 
