@@ -30,6 +30,7 @@
 // the CPU's SHA instructions and says why each use is sound.
 #![deny(unsafe_code)]
 
+pub mod adapter;
 mod bytes;
 mod dtype;
 mod error;
@@ -41,8 +42,10 @@ pub mod metadata;
 mod quant;
 mod sha256;
 mod sha256_hw;
+pub mod training;
 mod writer;
 
+pub use adapter::{is_adapter, lora_metadata, Lora, LoraLayer};
 pub use dtype::{byte_size, DType};
 pub use error::{Code, Error, Result};
 pub use file::{
@@ -58,4 +61,5 @@ pub use graph::{AttrValue, Graph, GraphBuf, GraphScratch, Opcode, ValueKind};
 pub use metadata::{Metadata, MetadataView, Value, ValueRef};
 pub use quant::{dequantize, dequantize_par, quantize, PARALLEL_DEQUANTIZE_MIN};
 pub use sha256::Sha256;
+pub use training::{Training, TrainingBuf, TrainingScratch};
 pub use writer::Writer;

@@ -4,6 +4,7 @@
 package mim
 
 import (
+	"fmt"
 	"os"
 	"testing"
 )
@@ -92,6 +93,61 @@ func BenchmarkContainerVerifyHashes(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		if err := f.VerifyHashes(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// benchState names 288 tensors as a 32-layer model does, for the training
+// and adapter benchmarks. rust/benches/state.rs builds the same files.
+func benchState() []string {
+	var names []string
+	for i := range 32 {
+		for _, n := range []string{"attn_k", "attn_norm", "attn_output", "attn_q", "attn_v", "ffn_down", "ffn_gate", "ffn_norm", "ffn_up"} {
+			names = append(names, fmt.Sprintf("blk.%d.%s.weight", i, n))
+		}
+	}
+	return names
+}
+
+func BenchmarkStateTraining(b *testing.B) {
+	w := NewWriter()
+	tr := &Training{Optimizer: "adamw", Counters: []TrainCounter{{"step", 1}}, Hyper: []TrainHyper{{"lr", 0, 1e-4}}}
+	for _, n := range benchState() {
+		for _, s := range []string{"", "@m", "@v"} {
+			must(b, w.AddTensor(n+s, F32, []uint64{1, 1}, make([]byte, 4)))
+		}
+		tr.Params = append(tr.Params, TrainParam{Tensor: n, States: []TrainState{{"m", n + "@m"}, {"v", n + "@v"}}})
+	}
+	sec, err := tr.Encode()
+	must(b, err)
+	must(b, w.AddSection(SectionTraining, false, sec))
+	f, err := Parse(encode(b, w))
+	must(b, err)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := f.Training(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStateLoRA(b *testing.B) {
+	w := NewWriter()
+	for _, n := range benchState() {
+		must(b, w.AddTensor(n+LoRASuffixA, F32, []uint64{1, 1}, make([]byte, 4)))
+		must(b, w.AddTensor(n+LoRASuffixB, F32, []uint64{1, 1}, make([]byte, 4)))
+	}
+	md, err := LoRAMetadata(8, "").Encode()
+	must(b, err)
+	must(b, w.AddSection(SectionMetadata, false, md))
+	f, err := Parse(encode(b, w))
+	must(b, err)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := f.LoRA(); err != nil {
 			b.Fatal(err)
 		}
 	}

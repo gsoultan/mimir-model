@@ -5,10 +5,10 @@ A Rust reader and writer for Mimir Model (`.mim`) files, written from the
 same bytes as the Go reference package in the repository root, and is tested
 against the same corpus in [`testdata`](../testdata).
 
-> **Status: step 2 of the port.** The container (preamble, index, sections,
+> **Status: step 3 of the port.** The container (preamble, index, sections,
 > tensors, hashes), the dtype table, the metadata section, the dequantizers
-> for every dtype and the graph section are done. The training section,
-> adapters, the interpreter, tokenizers, importers and exporters follow, one
+> for every dtype, the graph section, the training section and LoRA adapters
+> are done. The interpreter, tokenizers, importers and exporters follow, one
 > pull request each. Signing and remote loading are not ported yet.
 
 ```rust
@@ -23,6 +23,7 @@ let g = f.graph()?;                           // validated; read in place
 let ops = g.main().map_or(0, |main| main.num_ops());
 let mut row = vec![0f32; 4096];
 mim::dequantize(DType::Q4_K, block_bytes, &mut row)?; // any dtype to f32
+let step = f.training()?.and_then(|t| t.counter("step")); // to resume training
 f.verify_hashes()?;                           // on request: reads every byte
 
 let mut w = Writer::new();
@@ -34,9 +35,9 @@ w.write_file("out.mim")?;                     // temporary file, fsync, rename
 
 | rule | how it is checked |
 | --- | --- |
-| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` does the same to graphs, and nests subgraphs 200,000 deep on a 128 KiB stack. |
-| Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph with a reused `GraphScratch`, or `dequantize`. |
-| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` does so for each graph section. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. |
+| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
+| Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, or `dequantize`. |
+| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. |
 | No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; there is no I/O wait in the crate beyond reading or writing a local file. |
 | No data race | No shared mutable state. `File` is a `Copy` view of immutable bytes, so it is `Send` and `Sync`; `verify_hashes` and `dequantize_par` use scoped threads over disjoint slices. |
 
@@ -76,3 +77,12 @@ decode 4,194,304 elements to f32, both on 4 threads, on the same machine:
 
 These run at 18 to 43 GB/s of f32 written, near what memory takes on this
 machine, so timings vary by tens of percent between runs.
+
+`cargo bench --bench state` and `go test -bench State -run xxx .` read the
+training state (AdamW, 288 parameters, 864 tensors) and a LoRA adapter (288
+pairs) of a 32-layer model, checking every name against the tensor table:
+
+| operation | Go | Rust | |
+| --- | ---: | ---: | --- |
+| training section | 347 µs, 3199 allocs | 42 µs, 0 allocs | 8.2× faster |
+| LoRA adapter | 212 µs, 2324 allocs | 18 µs, 0 allocs | 12× faster |

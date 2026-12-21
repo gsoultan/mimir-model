@@ -563,17 +563,39 @@ impl<'a> File<'a> {
     /// The position in name order of the tensor called `name`, found by a
     /// binary search that allocates nothing.
     pub fn tensor_index(&self, name: &str) -> Option<usize> {
+        self.tensor_index_by(|row| row.cmp(name.as_bytes()))
+    }
+
+    /// As [`tensor_index`](Self::tensor_index), with `cmp` comparing a name
+    /// of the table with the one looked for.
+    fn tensor_index_by(&self, cmp: impl Fn(&[u8]) -> Ordering) -> Option<usize> {
         let (mut lo, mut hi) = (0usize, self.tcount);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let rn = self.row_name(self.row(mid)?).ok()?;
-            match rn.cmp(name.as_bytes()) {
+            match cmp(rn) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
                 Ordering::Equal => return Some(mid),
             }
         }
         None
+    }
+
+    /// As [`tensor_index`](Self::tensor_index) for the name `stem` followed
+    /// by `last`, trying row `hint` first: related tensors, such as a weight
+    /// and its optimizer state, are usually next to each other.
+    pub(crate) fn tensor_index_near(&self, stem: &[u8], last: &[u8], hint: usize) -> Option<usize> {
+        let near = self.row(hint).and_then(|r| self.row_name(r).ok());
+        if near.and_then(|n| n.strip_suffix(last)) == Some(stem) {
+            return Some(hint);
+        }
+        self.tensor_index_by(|row| match row.get(..stem.len()) {
+            Some(head) => head
+                .cmp(stem)
+                .then_with(|| row.get(stem.len()..).unwrap_or(&[]).cmp(last)),
+            None => row.cmp(stem), // shorter than the stem, so never equal
+        })
     }
 
     /// Looks a tensor up by name.

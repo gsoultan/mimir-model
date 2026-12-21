@@ -39,3 +39,7 @@ harness = false
 [[bench]]
 name = "quant"
 harness = false
+
+[[bench]]
+name = "state"
+harness = false
