@@ -34,8 +34,11 @@ mod bytes;
 mod dtype;
 mod error;
 mod file;
+mod float;
 mod format;
+pub mod graph;
 pub mod metadata;
+mod quant;
 mod sha256;
 mod sha256_hw;
 mod writer;
@@ -46,7 +49,13 @@ pub use file::{
     parse_preamble, parse_sections, read, File, Preamble, Scratch, Section, Sections, Shape,
     TensorInfo,
 };
+pub use float::{
+    bf16_to_f32, e2m1_to_f32, e8m0_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f8_e4m3_to_f32,
+    f8_e5m2_to_f32,
+};
 pub use format::*;
+pub use graph::{AttrValue, Graph, GraphBuf, GraphScratch, Opcode, ValueKind};
 pub use metadata::{Metadata, MetadataView, Value, ValueRef};
+pub use quant::{dequantize, dequantize_par, quantize, PARALLEL_DEQUANTIZE_MIN};
 pub use sha256::Sha256;
 pub use writer::Writer;

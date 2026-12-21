@@ -12,7 +12,7 @@
     clippy::indexing_slicing
 )]
 
-use mim::{File, Scratch};
+use mim::{File, GraphScratch, Scratch};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -77,5 +77,11 @@ fn main() {
     time("metadata get", || {
         black_box(m.get(black_box("general.name")));
     });
+    if f.section(mim::SectionKind::GRAPH).is_some() {
+        let mut gs = GraphScratch::new();
+        time("graph (validate)", || {
+            black_box(f.graph_with(&mut gs).unwrap().num_values());
+        });
+    }
     time("verify hashes", || f.verify_hashes().unwrap());
 }

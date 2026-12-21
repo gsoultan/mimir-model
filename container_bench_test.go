@@ -75,6 +75,17 @@ func BenchmarkContainerMetadata(b *testing.B) {
 	}
 }
 
+func BenchmarkContainerGraph(b *testing.B) {
+	f, _ := containerBenchFile(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := f.Graph(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkContainerVerifyHashes(b *testing.B) {
 	f, _ := containerBenchFile(b)
 	b.ReportAllocs()

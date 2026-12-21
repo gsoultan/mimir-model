@@ -35,3 +35,7 @@ indexing_slicing = "deny"
 [[bench]]
 name = "container"
 harness = false
+
+[[bench]]
+name = "quant"
+harness = false
