@@ -1,0 +1,37 @@
+[package]
+name = "mim"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Reader and writer for Mimir Model (.mim) files, written from the spec with no dependencies."
+license = "Apache-2.0"
+repository = "https://github.com/gsoultan/mimir-model"
+readme = "README.md"
+keywords = ["machine-learning", "model", "file-format", "mim"]
+categories = ["encoding", "science"]
+
+[dependencies]
+# None, by design: the format is meant to be cheap to implement.
+
+[dev-dependencies]
+# None. The tests carry their own small JSON reader.
+
+[lints.rust]
+# Denied everywhere; src/sha256_hw.rs (CPU SHA instructions) and the
+# allocation-counting test opt in.
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+# No panics in library code: fallible paths return `Result`.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[[bench]]
+name = "container"
+harness = false

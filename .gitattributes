@@ -7,3 +7,5 @@
 *.safetensors binary
 *.mim binary
 *.onnx binary
+*.rs text eol=lf
+*.toml text eol=lf
