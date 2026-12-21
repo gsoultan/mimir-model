@@ -11,7 +11,7 @@
 
 mod common;
 
-use mim::{File, Scratch, ValueRef};
+use mim::{AttrValue, DType, File, GraphScratch, Scratch, ValueRef};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -83,6 +83,50 @@ fn warm_paths_allocate_nothing() {
     });
     assert!(sum > 0);
     assert_eq!(n, 0, "warm paths allocated {n} times");
+
+    // Graphs: validating one and walking all of it.
+    let f = File::parse(&bytes).unwrap();
+    let mut gs = GraphScratch::new();
+    f.graph_with(&mut gs).unwrap();
+    let mut seen = 0u64;
+    let n = allocs(|| {
+        let g = f.graph_with(&mut gs).unwrap();
+        for sg in g.subgraphs() {
+            for op in sg.ops() {
+                for id in op.inputs().iter().chain(op.outputs().iter()) {
+                    let v = g.value(id as usize).unwrap();
+                    seen += v.name.len() as u64 + v.shape.len() as u64;
+                }
+                for a in op.attrs() {
+                    seen += match a.value {
+                        AttrValue::Ints(x) => x.iter().count() as u64,
+                        AttrValue::String(s) => s.len() as u64,
+                        _ => a.key.len() as u64,
+                    };
+                }
+            }
+        }
+    });
+    assert!(seen > 0);
+    assert_eq!(n, 0, "graph paths allocated {n} times");
+
+    // Dequantizing on one thread.
+    let src = vec![0u8; 8192];
+    let mut dst = vec![0f32; 1024];
+    let n = allocs(|| {
+        for dt in [
+            DType::F16,
+            DType::BF16,
+            DType::Q8_0,
+            DType::Q4_0,
+            DType::Q4_K,
+            DType::Q6_K,
+        ] {
+            let len = mim::byte_size(dt, &[dst.len() as u64]).unwrap() as usize;
+            mim::dequantize(dt, &src[..len], &mut dst).unwrap();
+        }
+    });
+    assert_eq!(n, 0, "dequantize allocated {n} times");
 
     // A failed parse allocates only its error message.
     let mut bad = sample.clone();
