@@ -64,10 +64,15 @@ fn output_is_that_of_the_go_tool() {
 #[test]
 fn failures_are_reported() {
     let signed = format!("{ROOT}signed.mim");
-    // It cannot verify a signature yet, and must not pass over that.
     let out = inspect(&["-verify", &signed]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot verify the signature"));
+    if cfg!(feature = "sign") {
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\nsignature ok\n"));
+    } else {
+        // It cannot verify a signature, and must not pass over that.
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cannot verify the signature"));
+    }
     for (args, code) in [
         (&[][..], 2),
         (&["-nope", &signed], 2),

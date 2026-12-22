@@ -61,6 +61,8 @@ jobs:
     defaults:
       run:
         working-directory: rust
+        # Unlike PowerShell, it stops at the first command that fails.
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -73,18 +75,22 @@ jobs:
         run: cargo fmt --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
 
       - name: cargo test
         run: cargo test
 
       - name: cargo test --release
-        run: cargo test --release
+        run: |
+          cargo test --release
+          cargo test --release --all-features
 
       - name: cargo doc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --all-features
 
   python:
     strategy:

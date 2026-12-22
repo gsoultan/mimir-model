@@ -98,8 +98,11 @@ fn run(input: &Path, out: &Path, format: Format) -> Result<u64, String> {
     let file = File::parse(&bytes).map_err(at)?;
     file.verify_hashes().map_err(at)?;
     if file.section(SectionKind::SIGNATURE).is_some() {
+        #[cfg(feature = "sign")]
+        file.verify_signature(&[]).map_err(at)?;
+        #[cfg(not(feature = "sign"))]
         eprintln!(
-            "mim-export: {} is signed, which this tool cannot check yet",
+            "mim-export: {} is signed, which this build cannot check",
             input.display()
         );
     }

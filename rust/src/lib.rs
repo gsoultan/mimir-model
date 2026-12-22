@@ -1,7 +1,8 @@
 //! # mim
 //!
 //! Reader and writer for [Mimir Model](https://github.com/gsoultan/mimir-model)
-//! (`.mim`) files, written from the spec with no dependencies. The only `unsafe`
+//! (`.mim`) files, written from the spec with no dependencies; the
+//! `sign` feature, off by default, adds `ed25519-dalek`. The only `unsafe`
 //! is in two small modules that call the CPU's SHA-256 and vector
 //! instructions. It is the Rust counterpart of the Go reference package and
 //! reads and writes the same bytes.
@@ -46,6 +47,8 @@ pub mod import;
 pub mod interp;
 mod json;
 pub mod kernels;
+#[cfg(feature = "sign")]
+mod keys;
 mod math;
 pub mod metadata;
 mod quant;
@@ -71,10 +74,12 @@ pub use float::{
 };
 pub use format::*;
 pub use graph::{AttrValue, Graph, GraphBuf, GraphScratch, Opcode, ValueKind};
+#[cfg(feature = "sign")]
+pub use keys::{parse_public_keys, public_key_pem, SigningKey};
 pub use metadata::{Metadata, MetadataView, Value, ValueRef};
 pub use quant::{dequantize, dequantize_par, quantize, PARALLEL_DEQUANTIZE_MIN};
 pub use sha256::Sha256;
-pub use sign::Signature;
+pub use sign::{key_id, Signature};
 pub use tensor::{tensor_size, Tensor, TensorMut, TensorRef};
 pub use tokenizer::Tokenizer;
 pub use training::{Training, TrainingBuf, TrainingScratch};

@@ -9,6 +9,8 @@ use crate::error::{bail, Result};
 use crate::file::Shape;
 use crate::format::*;
 use crate::sha256::Sha256;
+use crate::sign::{self, Signature, SignedSection, SignedTensor};
+use crate::File;
 
 struct WTensor<'a> {
     name: &'a str,
@@ -31,6 +33,16 @@ pub struct Writer<'a> {
     hash: bool,
     tensors: Vec<WTensor<'a>>,
     sections: Vec<WSection<'a>>,
+    sign: Option<Signing<'a>>,
+}
+
+type Sign<'a> = dyn Fn(&[u8]) -> Result<[u8; 64]> + 'a;
+
+struct Signing<'a> {
+    public_key: [u8; 32],
+    signer: String,
+    time: Option<i64>,
+    sign: Box<Sign<'a>>,
 }
 
 impl Default for Writer<'_> {
@@ -47,7 +59,55 @@ impl<'a> Writer<'a> {
             hash: true,
             tensors: Vec::new(),
             sections: Vec::new(),
+            sign: None,
         }
+    }
+
+    /// A writer of all that `f` holds but its signature, with every tensor
+    /// at its offset. It writes the same file again, unsigned or signed anew
+    /// with [`Writer::sign_with`].
+    pub fn from_file(f: &File<'a>) -> Result<Self> {
+        let mut w = Writer::new();
+        w.data_alignment(f.preamble().data_alignment);
+        // In the order of their data, packing puts each where it was.
+        let mut tensors: Vec<_> = f.tensors().collect();
+        tensors.sort_by_key(|t| (t.offset, t.length));
+        for t in tensors {
+            w.add_tensor(t.name, t.dtype, t.shape.dims(), f.tensor_data(&t))?;
+        }
+        for s in f.sections().iter() {
+            if s.kind != SectionKind::WEIGHTS && s.kind != SectionKind::SIGNATURE {
+                w.sections.push(WSection {
+                    kind: s.kind,
+                    flags: s.flags,
+                    data: f.section_bytes(&s),
+                });
+            }
+        }
+        Ok(w)
+    }
+
+    /// Signs the file when it is written (spec/signing.md): `sign` is given
+    /// the message, and returns its Ed25519 signature by the private key of
+    /// `public_key`. The file records `signer`, which may be empty, and
+    /// `time`, in seconds since 1970, if given.
+    pub fn sign_with(
+        &mut self,
+        public_key: [u8; 32],
+        signer: &str,
+        time: Option<i64>,
+        sign: impl Fn(&[u8]) -> Result<[u8; 64]> + 'a,
+    ) -> Result<&mut Self> {
+        if time.is_some_and(|t| t <= 0) {
+            bail!(BadSignature, "the time of signing is not after 1970");
+        }
+        self.sign = Some(Signing {
+            public_key,
+            signer: signer.into(),
+            time,
+            sign: Box::new(sign),
+        });
+        Ok(self)
     }
 
     /// Sets the alignment of the weights section: a power of two from
@@ -145,7 +205,30 @@ impl<'a> Writer<'a> {
         }
         let pool_len: u64 = self.tensors.iter().map(|t| t.name.len() as u64).sum();
 
-        let nsec = self.sections.len() as u64 + 1;
+        // Signing needs the hashes whether or not they are written.
+        let mut sections: Vec<(SectionKind, u32, &[u8], [u8; 32])> = Vec::new();
+        let mut weights_hash = [0; 32];
+        let hashing = self.hash || self.sign.is_some();
+        for s in &self.sections {
+            let hash = match hashing {
+                true => Sha256::digest(s.data),
+                false => [0; 32],
+            };
+            sections.push((s.kind, s.flags, s.data, hash));
+        }
+        if hashing {
+            let mut h = HashWriter(Sha256::new());
+            self.write_weights(&mut Counter { w: &mut h, n: 0 }, 0)?;
+            weights_hash = h.0.finish();
+        }
+        let signature;
+        if let Some(by) = &self.sign {
+            signature = self.signature(by, &order, &sections, data_len, weights_hash)?;
+            let hash = Sha256::digest(&signature);
+            sections.push((SectionKind::SIGNATURE, 0, &signature, hash));
+        }
+
+        let nsec = sections.len() as u64 + 1;
         let ntens = self.tensors.len() as u64;
         let index_len =
             INDEX_HEADER_SIZE + nsec * SECTION_ENTRY_SIZE + ntens * TENSOR_ENTRY_SIZE + pool_len;
@@ -155,11 +238,11 @@ impl<'a> Writer<'a> {
 
         // Sections follow the index on 64-byte boundaries, then the weights.
         let mut pos = align_up(PREAMBLE_SIZE + index_len, 64).ok_or_else(overflow)?;
-        let mut offs = Vec::with_capacity(self.sections.len());
-        for s in &self.sections {
+        let mut offs = Vec::with_capacity(sections.len());
+        for (_, _, data, _) in &sections {
             offs.push(pos);
             pos = pos
-                .checked_add(s.data.len() as u64)
+                .checked_add(data.len() as u64)
                 .and_then(|p| align_up(p, 64))
                 .ok_or_else(overflow)?;
         }
@@ -169,7 +252,11 @@ impl<'a> Writer<'a> {
         let mut head = vec![0u8; to_usize(PREAMBLE_SIZE + index_len)?];
         put(&mut head, 0, &MAGIC);
         put_u16(&mut head, 4, FORMAT_MAJOR);
-        put_u16(&mut head, 6, FORMAT_MINOR);
+        let minor = match self.sign {
+            Some(_) => FORMAT_MINOR_SIGNED,
+            None => FORMAT_MINOR,
+        };
+        put_u16(&mut head, 6, minor);
         put_u32(&mut head, 8, BYTE_ORDER_MARK);
         put_u32(&mut head, 12, self.data_alignment);
         put_u64(&mut head, 16, PREAMBLE_SIZE);
@@ -185,35 +272,27 @@ impl<'a> Writer<'a> {
 
         let hash = self.hash;
         let mut put_section =
-            |i: usize, kind: SectionKind, flags: u32, off: u64, n: u64, h: Option<[u8; 32]>| {
+            |i: usize, kind: SectionKind, flags: u32, off: u64, n: u64, h: &[u8; 32]| {
                 let e = idx + INDEX_HEADER_SIZE as usize + i * SECTION_ENTRY_SIZE as usize;
                 put_u32(&mut head, e, kind.0);
                 put_u32(&mut head, e + 4, flags);
                 put_u64(&mut head, e + 8, off);
                 put_u64(&mut head, e + 16, n);
-                if let Some(h) = h {
+                if hash {
                     put(&mut head, e + 24, &[HashAlg::SHA256.0]);
-                    put(&mut head, e + 32, &h);
+                    put(&mut head, e + 32, h);
                 }
             };
-        let weights_hash = if hash {
-            let mut h = HashWriter(Sha256::new());
-            self.write_weights(&mut Counter { w: &mut h, n: 0 }, 0)?;
-            Some(h.0.finish())
-        } else {
-            None
-        };
         put_section(
             0,
             SectionKind::WEIGHTS,
             FLAG_REQUIRED,
             data_off,
             data_len,
-            weights_hash,
+            &weights_hash,
         );
-        for (i, (s, &off)) in self.sections.iter().zip(&offs).enumerate() {
-            let h = hash.then(|| Sha256::digest(s.data));
-            put_section(i + 1, s.kind, s.flags, off, s.data.len() as u64, h);
+        for (i, ((kind, flags, data, h), &off)) in sections.iter().zip(&offs).enumerate() {
+            put_section(i + 1, *kind, *flags, off, data.len() as u64, h);
         }
 
         let rows = idx + (INDEX_HEADER_SIZE + nsec * SECTION_ENTRY_SIZE) as usize;
@@ -239,13 +318,57 @@ impl<'a> Writer<'a> {
 
         let mut cw = Counter { w: out, n: 0 };
         cw.write_all(&head)?;
-        for (s, &off) in self.sections.iter().zip(&offs) {
+        for ((_, _, data, _), &off) in sections.iter().zip(&offs) {
             cw.pad(off)?;
-            cw.write_all(s.data)?;
+            cw.write_all(data)?;
         }
         cw.pad(data_off)?;
         self.write_weights(&mut cw, data_off)?;
         Ok(cw.n)
+    }
+
+    /// Signs what is about to be written, and encodes the section with it.
+    fn signature(
+        &self,
+        by: &Signing<'_>,
+        order: &[usize],
+        sections: &[(SectionKind, u32, &[u8], [u8; 32])],
+        data_len: u64,
+        weights_hash: [u8; 32],
+    ) -> Result<Vec<u8>> {
+        let mut tensors = Vec::with_capacity(order.len());
+        tensors.extend(order.iter().filter_map(|&i| {
+            self.tensors.get(i).map(|t| SignedTensor {
+                name: t.name,
+                dtype: t.dtype,
+                shape: t.shape,
+                offset: t.offset,
+                length: t.data.len() as u64,
+            })
+        }));
+        let mut signed = vec![SignedSection {
+            kind: SectionKind::WEIGHTS,
+            flags: FLAG_REQUIRED,
+            length: data_len,
+            hash: weights_hash,
+        }];
+        signed.extend(
+            sections
+                .iter()
+                .map(|&(kind, flags, data, hash)| SignedSection {
+                    kind,
+                    flags,
+                    length: data.len() as u64,
+                    hash,
+                }),
+        );
+        let message = sign::message(tensors.into_iter(), signed, &by.signer, by.time);
+        sign::encode(&Signature {
+            public_key: &by.public_key,
+            value: &(by.sign)(&message)?,
+            signer: &by.signer,
+            time: by.time,
+        })
     }
 
     fn name(&self, pair: &[usize], k: usize) -> &'a str {

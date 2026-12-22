@@ -1,7 +1,7 @@
 # mim for Rust
 
 A Rust reader and writer for Mimir Model (`.mim`) files, written from the
-[spec](../spec) with no dependencies. It reads and writes the
+[spec](../spec) with no dependencies but for one optional feature. It reads and writes the
 same bytes as the Go reference package in the repository root, and is tested
 against the same corpus in [`testdata`](../testdata).
 
@@ -12,7 +12,8 @@ against the same corpus in [`testdata`](../testdata).
 > library's composites, the tokenizers, `mim-inspect`, and the importers of
 > GGUF, safetensors, Hugging Face checkpoints and ONNX with `mim-import`, and
 > the exporters to GGUF and ONNX with `mim-export`, fast paths on one or
-> several cores, and `mim-run` are done. Signing, checking a signature and remote loading are not
+> several cores, and `mim-run` are done. Signing and
+> checking signatures come with the `sign` feature. Remote loading is not
 > ported yet.
 
 ```rust
@@ -55,13 +56,29 @@ memory for the whole model.
 `cargo run --release --bin mim-export -- -o model.gguf model.mim` writes GGUF,
 or ONNX with `-o model.onnx`; `mim::export` does it from code, to any
 `io::Write`, without copying the weights. It checks the hashes of the input,
-but not a signature, and says so.
+and its signature if it is built with the `sign` feature; if not, it says so.
 
 `cargo run --release --bin mim-run -- -m tinyllama.mim -p "Once upon a time"`
 writes text with a language model imported with `-graph`, and says on standard
 error how fast it went. It takes the flags of the Go tool, except for its
 profiler and URLs, and `-threads` (all cores by default); with `-temp 0`, the
 default, it writes the same text. `mim::generate` does it from code.
+
+## Signatures
+
+The `sign` feature, off by default, adds `File::verify_signature`,
+`Writer::sign`, `SigningKey` and the `mim-sign` tool, which takes the flags
+and keys of the Go tool. It brings in `ed25519-dalek`: hand-written
+cryptography is not worth the risk.
+
+```sh
+cargo run --release --features sign --bin mim-sign -- -keygen team
+cargo run --release --features sign --bin mim-sign -- -key team.key model.mim
+cargo run --release --features sign --bin mim-sign -- -verify -trust team.pub model.mim
+```
+
+Without the feature, `File::signed_message` and `Writer::sign_with` read and
+write signed files with an Ed25519 of the caller's.
 
 ## Fast paths and threads
 

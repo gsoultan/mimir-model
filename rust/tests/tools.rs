@@ -217,7 +217,14 @@ fn exports_files() {
         (&["-o", "x.gguf", "none.mim"], 1, "none.mim"),
         (&["-o", "x.gguf", "bad.mim"], 1, "hash-mismatch"),
         (&["-o", "x.onnx", &signed], 1, "has variables"),
-        (&["-o", "signed.gguf", &signed], 0, "cannot check yet"),
+        (
+            &["-o", "signed.gguf", &signed],
+            0,
+            match cfg!(feature = "sign") {
+                true => "wrote signed.gguf",
+                false => "cannot check",
+            },
+        ),
     ] {
         let out = export(args);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
