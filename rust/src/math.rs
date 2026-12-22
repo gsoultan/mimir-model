@@ -83,7 +83,7 @@ fn expmulti(hi: f64, lo: f64, k: i32) -> f64 {
 }
 
 /// e^x.
-fn exp(x: f64) -> f64 {
+pub(crate) fn exp(x: f64) -> f64 {
     const OVERFLOW: f64 = 7.09782712893383973096e+02;
     const UNDERFLOW: f64 = -7.45133219101941108420e+02;
     const NEAR_ZERO: f64 = 1.0 / (1u64 << 28) as f64;

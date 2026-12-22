@@ -40,6 +40,7 @@ pub mod export;
 mod file;
 mod float;
 mod format;
+pub mod generate;
 pub mod graph;
 pub mod import;
 pub mod interp;
