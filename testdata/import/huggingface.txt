@@ -1,0 +1,48 @@
+llama3: 6872411e83aef562c6b1ebbaedcb70e876dd147f7d23b7d889919fe8ae60ff63
+llama without post-processor: d51a2907eab192954087339c08ed7ebfe2fb18af3d01827eb445b8c8d22cd4e4
+llama with inv_freq: b9b795a1f6143b87b1ceb77059e4c86cd9e806746a0424d21cfc210def00f35b
+mistral: 3ae27c8935df07fb64463db37904deb65e22ae541b42cb7d92cfcfa33555169f
+mistral, metaspace: f8d1e566ba52366d0d7500d900d8d106e624b6eea571a8a8e59c9f9c10dbc693
+mistral, older metaspace: 9256f6da513ff7c8d2498ac9450ef49295b7a646d342b5f9c33292c70a10586d
+mistral, bare metaspace: e9e0afaba2aa2ac27e560b69e2fbf9ebbe9f8eb2b02969c74f18a0c10ee7aabb
+qwen2: 69435e173e6d07bcee0fe6decada2d27c72df63096702dbedbda1e62a9882aa7
+qwen3: 449a873ebe04b895172b9cb82c792c50359c2fb47026b6695edf2f1e71f3e637
+gemma2: 3ccdc8abb1faa1bd0a10e0ab5f4f0fac97c092d9a42cf073804e65166d6b5572
+gemma3: 5fadf676060500fd7254f048241d5dc7a8be227e726051db3e3a892a35125fa8
+gemma3 with images: dc5e537084bf125f433484d91ca618244179c5f7da71cf1dd563afccfe4bc54f
+phi3: 93f373a9fd5668cce1d35650c7625ca273614c1af2bc703de5736bd8c88771cf
+phi3, short context: bcd82b0d9aaa25b43b093e848ef4748b6b6a66af7689910b51e641c550801eb5
+phi4, a quarter less rotated: 638d2a9c1ea32d21f2795c0af9e3bf6a12713922b4a8e5dba32b1af32f4982ed
+phi4, rounded: 34bc3d97819724c4d0f3ae1e1c794da8b2f9eaaab44775012ea933298c455cad
+bge: 8219b184d7ffae92f7a5a5a28fc32e7ca2c43d81cf67e02a06245b7ec802b045
+multilingual-e5: 7f5a22058a87f27c29a97770ee08b99720751d95f9b80804ccbec62d14ef7ee9
+xlm-roberta re-ranker: 8ce10cedf1c3a9d697f546df212bb5cdfc12225c6d0c1dd9c8a427746839906a
+xlm-roberta without padding: 6c9fbe9063087cc20ce940e54bafd91779d8cc13401e64b2b04d2bea8505bd35
+nomic: d470a32550815107c7313e208c96fb51d56f15bac51d735defdd393b7d2a0236
+nomic, defaults: 54d597e12256432b8317a02d45e6412bc215d21cb5588e3ae7ff8f30c00e55ec
+whisper: 96a5d4b62f81c72448daf5b7aece93c66ba47d8ca5bd25423818cdebeab24226
+clip: ec0b93e53a2b95257b67ac731c6963e8003e10248185b220dd34a7b4829ec904
+whisper, ids as a string: 3abed95163c376366a843d34c58786f4d85819ccf71e156c15b40ef018ba5191
+clip, sizes as objects: 0ca5941c9e252bca7cfe3ef3ecc0503befedd44e9ddaab8e8a23989149188c98
+no config: error
+a GPT-2: error
+no sizes: error
+a negative size: error
+a suppressed id: error
+a WordPiece whisper: error
+no word end: error
+a crop: error
+a stray tensor: error
+a Gemma norm in Qwen: error
+yarn: error
+a WordPiece language model: error
+no end token: error
+a small vocabulary: error
+a bad merge: error
+another activation: error
+a missing tensor: error
+odd rows: error
+a BPE encoder: error
+no pooling mode: error
+relative positions: error
+no separator: error

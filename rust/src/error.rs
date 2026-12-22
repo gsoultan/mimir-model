@@ -81,6 +81,9 @@ pub enum Code {
     OverBudget,
     /// The caller stopped a run, or its deadline passed.
     Stopped,
+    /// An importer cannot convert its source: it is malformed, or holds
+    /// something that is not supported. Not an error of a mim file.
+    BadSource,
     /// An I/O error outside the format (reading or writing a file).
     Io,
 }
@@ -125,6 +128,7 @@ impl Code {
             Code::InvalidOp => "invalid-op",
             Code::OverBudget => "over-budget",
             Code::Stopped => "stopped",
+            Code::BadSource => "bad-source",
             Code::Io => "io",
         }
     }

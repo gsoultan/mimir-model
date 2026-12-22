@@ -55,3 +55,7 @@ harness = false
 [[bench]]
 name = "tokenizer"
 harness = false
+
+[[bench]]
+name = "import"
+harness = false

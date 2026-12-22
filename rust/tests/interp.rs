@@ -11,7 +11,7 @@
 mod common;
 
 use common::graphs::{at, float, int, ints, named, string, sub, Build};
-use common::Json;
+use common::{base64, Json};
 use mim::graph::{AttrBuf, AttrValueBuf, CompositeBuf, Dim, Update};
 use mim::interp::{supported, Program, Until};
 use mim::kernels::eval_new;
@@ -97,27 +97,6 @@ fn call(
         .zip(inputs.iter().copied())
         .collect();
     once(&b, &feeds)
-}
-
-fn base64(s: &str) -> Vec<u8> {
-    let six = |c: u8| match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => panic!("{c}"),
-    };
-    let (mut acc, mut bits, mut out) = (0u32, 0, vec![]);
-    for c in s.bytes().filter(|c| *c != b'=') {
-        acc = acc << 6 | u32::from(six(c));
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    out
 }
 
 /// Runs a model's recorded runs in one session, and compares the outputs

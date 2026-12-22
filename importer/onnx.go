@@ -1418,9 +1418,11 @@ func (c *onnxConverter) batchNorm(n *onnxNode, out string) error {
 	// y = x * a + b with a = scale / sqrt(var + eps), b = bias - mean * a,
 	// computed in float64 and rounded once.
 	a, b := make([]float64, ch), make([]float64, ch)
+	// The conversion keeps CPUs with fused multiply-adds from rounding
+	// otherwise than the rest.
 	for i := range a {
 		a[i] = p[0][i] / math.Sqrt(p[3][i]+eps)
-		b[i] = p[1][i] - p[2][i]*a[i]
+		b[i] = p[1][i] - float64(p[2][i]*a[i])
 	}
 	dims := make([]int64, len(s))
 	for i := range dims {
