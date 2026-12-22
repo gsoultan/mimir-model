@@ -8,10 +8,12 @@
 //! The prompt is run through the graph in one step, then each new token in
 //! one of its own. The most likely token is chosen, or with `-temp` one is
 //! drawn from the 40 most likely. The flags are those of the Go tool of the
-//! same name, and `-threads`.
+//! same name, and `-threads`. The model can also be at an `http://`,
+//! `https://` or `s3://` URL, of which only what the graph uses is fetched.
 
 use mim::generate::{LanguageModel, Sampler};
-use mim::interp::Program;
+use mim::interp::{Program, Until};
+use mim::remote::{is_url, Remote};
 use mim::tokenizer::Encoder;
 use mim::File;
 use std::ffi::OsString;
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 const USAGE: &str =
     "usage: mim-run -m model.mim -p prompt [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref]
   -m string
-    \tmodel file (.mim with a graph)
+    \tmodel file or URL (.mim with a graph)
   -n int
     \tnumber of tokens to generate (default 64)
   -p string
@@ -149,7 +151,14 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
 /// returns how long it took.
 fn run(o: &Options) -> Result<String> {
     let start = Instant::now();
-    let bytes = mim::read(&o.model)?;
+    let bytes = match o.model.to_str().filter(|m| is_url(m)) {
+        Some(url) => {
+            let mut remote = Remote::open(url, &Until::default())?;
+            remote.fetch_graph(&Until::default())?;
+            remote.into_bytes()
+        }
+        None => mim::read(&o.model)?,
+    };
     let file = File::parse(&bytes)?;
     let program = Program::load(&file)?.fast_paths(!o.exact);
     let model = LanguageModel::with_program(&file, program)?;

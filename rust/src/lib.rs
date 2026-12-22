@@ -1,11 +1,12 @@
 //! # mim
 //!
 //! Reader and writer for [Mimir Model](https://github.com/gsoultan/mimir-model)
-//! (`.mim`) files, written from the spec with no dependencies; the
-//! `sign` feature, off by default, adds `ed25519-dalek`. The only `unsafe`
-//! is in two small modules that call the CPU's SHA-256 and vector
-//! instructions. It is the Rust counterpart of the Go reference package and
-//! reads and writes the same bytes.
+//! (`.mim`) files, written from the spec with no dependencies. Three
+//! features, off by default, add some: `sign`, for signatures, adds
+//! `ed25519-dalek`; `remote`, for reading URLs, adds kinetio-http; and `tls`,
+//! for `https` ones, adds `rustls` and `webpki-roots`. The only `unsafe` is in two small modules that call the
+//! CPU's SHA-256 and vector instructions. It is the Rust counterpart of the
+//! Go reference package and reads and writes the same bytes.
 //!
 //! ```
 //! use mim::{DType, File, Writer};
@@ -34,6 +35,8 @@
 #![deny(unsafe_code)]
 
 pub mod adapter;
+#[cfg(any(feature = "sign", feature = "remote", test))]
+mod base64;
 mod bytes;
 mod dtype;
 mod error;
@@ -52,6 +55,7 @@ mod keys;
 mod math;
 pub mod metadata;
 mod quant;
+pub mod remote;
 mod sha256;
 mod sha256_hw;
 mod sign;

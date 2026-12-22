@@ -331,7 +331,7 @@ pub struct Until<'c> {
 }
 
 impl Until<'_> {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             bail!(Stopped, "the run was stopped");
         }
