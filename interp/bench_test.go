@@ -55,6 +55,59 @@ func BenchmarkTinyCNN(b *testing.B) {
 	}
 }
 
+// BenchmarkModels runs the PyTorch exports of testdata, on the canonical
+// bodies and on the fast paths. The Rust side is rust/benches/interp.rs.
+func BenchmarkModels(b *testing.B) {
+	for _, name := range []string{"tiny-cnn", "tiny-gpt", "tiny-llama", "tiny-llama-kv", "audio"} {
+		f, err := mim.Open(filepath.Join("..", "testdata", "pytorch", name+".mim"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, fast := range []bool{false, true} {
+			p, err := Load(f)
+			if err != nil {
+				b.Fatal(err)
+			}
+			p.FastPaths = fast
+			in := map[string]*ref.Tensor{}
+			for _, id := range p.g.Subgraphs[0].Inputs {
+				in[p.g.Values[id].Name] = benchInput(b, p.g.Values[id])
+			}
+			s := p.NewSession()
+			b.Run(fmt.Sprintf("%s/fast=%v", name, fast), func(b *testing.B) {
+				b.ReportAllocs()
+				for range b.N {
+					if _, err := s.Run(in); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+		f.Close()
+	}
+}
+
+// benchInput is an input of the declared shape, 4 for a symbolic size:
+// integers are zero.
+func benchInput(b *testing.B, v mim.Value) *ref.Tensor {
+	shape := make([]int, len(v.Shape))
+	for i, d := range v.Shape {
+		if shape[i] = int(d); d < 0 {
+			shape[i] = 4
+		}
+	}
+	x, err := ref.New(v.DType, shape)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if v.DType == mim.F32 {
+		for i := range x.NumElems() {
+			x.SetBits(i, uint64(math.Float32bits(float32(i%13)/13-0.5)))
+		}
+	}
+	return x
+}
+
 // TestRunsReuseBuffers runs tiny-cnn again and again, as a server does,
 // and checks that each run's outputs are its own: reusing the buffers of
 // dropped values must neither change a result the caller holds nor give

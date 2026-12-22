@@ -8,6 +8,7 @@
 //! flushed (section 3.4). Every result is the same on every platform.
 
 mod cast;
+pub(crate) mod composite;
 mod elementwise;
 mod movement;
 mod reduce;
@@ -452,7 +453,7 @@ fn shrink(a: &Attrs<'_>, x: &TensorRef<'_>, out: &mut TensorMut<'_>) -> Result<(
 }
 
 /// The shape equal-rank shapes broadcast to (section 3.1).
-fn broadcast(op: Opcode, shapes: &[&[usize]]) -> Result<Dims> {
+pub(crate) fn broadcast(op: Opcode, shapes: &[&[usize]]) -> Result<Dims> {
     let mut out = Dims::new(shapes.first().copied().unwrap_or(&[]))?;
     for s in shapes.iter().skip(1) {
         if s.len() != out.len() {

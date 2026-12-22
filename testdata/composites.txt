@@ -1,0 +1,279 @@
+# Composites of the standard library on pseudo-random operands, and SHA-256
+# digests (the first 8 bytes) of the results of their canonical bodies. Go
+# (interp/digest_test.go) and Rust (rust/tests/composites.rs) must both give
+# these bits; any NaN counts as one value. On each line:
+#
+#   name | attributes | inputs | outputs | digests
+#
+# An attribute is key=type:value, an operand dtype:shape, and @n after the
+# shape draws integers below n. Run MIM_UPDATE=1 go test ./interp -run
+# CompositeDigests after adding a line, which may leave its digests out.
+exp.v1 |  | f32:4,50 | f32:4,50 | cec60f6ee758db74
+sigmoid.v1 |  | f32:4,50 | f32:4,50 | 83e8e3b86f17aa46
+silu.v1 |  | f32:4,50 | f32:4,50 | bfb538737d79eb68
+tanh.v1 |  | f32:4,50 | f32:4,50 | fc7b27117411dec9
+cos.v1 |  | f32:4,50 | f32:4,50 | 81b0efd07a759fc0
+erf.v1 |  | f32:4,50 | f32:4,50 | 591222fe79258822
+gelu_erf.v1 |  | f32:4,50 | f32:4,50 | bea86e8037d4a2ca
+gelu_tanh.v1 |  | f32:4,50 | f32:4,50 | e7f616446ad48250
+matmul.v1 |  | f32:2,1,5,7 f32:1,3,7,70 | f32:2,3,5,70 | 5ddf6b6bc90df3fe
+matmul.v1 |  | f32:5,70 f32:70,1 | f32:5,1 | 9b8b0a18bb6045ba
+linear.v1 |  | f32:3,9 f32:70,9 | f32:3,70 | 08b55396351000a1
+linear.v1 |  | f32:2,1,3,33 f32:130,33 f32:130 | f32:2,1,3,130 | 0ae435ee3d046d66
+softmax.v1 |  | f32:6,70,3 | f32:6,70,3 | ac94ff956b9626f7
+softmax.v1 | axis=i:0 | f32:6,70,3 | f32:6,70,3 | 10e0d78debae410e
+softmax.v1 | axis=i:1 | f32:6,70,3 | f32:6,70,3 | 376385faeb303add
+rms_norm.v1 |  | f32:3,40 | f32:3,40 | dae9213d4e70c026
+rms_norm.v1 | axis=i:1 epsilon=f:0.01 | f32:3,4,5 f32:4,5 | f32:3,4,5 | 81e3bc4eca58d782
+layer_norm.v1 |  | f32:3,40 f32:40 | f32:3,40 | 338e0ca5a672fd77
+layer_norm.v1 | axis=i:-2 epsilon=f:0.001 | f32:3,4,5 f32:4,5 f32:4,5 | f32:3,4,5 | 927c1a9d9ec15dea
+mean.v1 | axes=l:0,-1 | f32:7,3,33 | f32:1,3,1 | f4f8be434596c39e
+cumsum.v1 | axis=i:1 | f32:3,17,5 | f32:3,17,5 | c1f193b8082c0dd7
+cumsum.v1 | axis=i:0 exclusive=i:1 | f32:3,17,5 | f32:3,17,5 | e85d17e14eef0205
+cumsum.v1 | axis=i:-1 reverse=i:1 | f32:3,17,5 | f32:3,17,5 | 006ccb339828c248
+cumsum.v1 | axis=i:1 exclusive=i:1 reverse=i:1 | f32:3,17,5 | f32:3,17,5 | de2684ddc16aa012
+conv2d.v1 |  | f32:2,3,9,8 f32:4,3,3,2 | f32:2,4,7,7 | 90a9d475cf755bba
+conv2d.v1 | strides=l:2,3 dilations=l:2,1 pads=l:1,2,3,0 groups=i:2 | f32:1,4,11,90 f32:6,2,3,4 f32:6 | f32:1,6,5,30 | 57ed01ad604148ec
+conv2d.v1 | pads=l:1,1,1,1 groups=i:5 | f32:1,5,6,70 f32:5,1,3,3 f32:5 | f32:1,5,6,70 | 0d639f320e2bee5f
+conv2d.v1 | strides=l:1,2 pads=l:4,4,4,4 | f32:1,1,2,2 f32:1,1,2,2 | f32:1,1,9,5 | 6c9a96dd89dcedae
+swiglu.v1 |  | f32:3,40 f32:3,40 | f32:3,40 | 4c7039c4bec46582
+geglu.v1 |  | f32:3,40 f32:3,1 | f32:3,40 | 29f93263061cd1c1
+geglu.v1 | approximate=s:tanh | f32:3,40 f32:3,40 | f32:3,40 | bdc54da373f0c06b
+attention.v1 |  | f32:1,3,4,16 f32:1,3,9,16 f32:1,3,9,16 | f32:1,3,4,16 | 1eb7fa0ef348ab19
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f32:2,4,3,8 f32:2,2,5,8 f32:2,2,5,6 | f32:2,4,3,6 | d5e7e420472da9f2
+attention.v1 | num_kv_heads=i:2 scale=f:0.3 softcap=f:5 | f32:2,4,3,8 f32:2,2,5,8 f32:2,2,5,6 bool:1,1,3,5 | f32:2,4,3,6 | 2c022dba06dfd70c
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f32:2,4,3,8 f32:2,2,5,8 f32:2,2,5,6 f32:2,1,1,5 | f32:2,4,3,6 | 4996ad40147d50e3
+attention.v2 | num_kv_heads=i:2 causal=i:1 | f32:2,4,3,8 f16:2,2,5,8 bf16:2,2,5,6 | f32:2,4,3,6 | d800fabe61d7b2fe
+embedding.v1 |  | f32:9,16 i64:2,5@9 | f32:2,5,16 | a4198c8fbeb6b2c0
+top_k.v1 | k=i:3 | f32:4,30 | f32:4,3 i64:4,3 | ed0df8cbda48de21 191dae0b4f164770
+top_k.v1 | k=i:7 axis=i:0 largest=i:0 | f32:30,4 | f32:7,4 i64:7,4 | 3cb90e33478bf458 87e8fad1ac16c431
+argsort.v1 | descending=i:1 axis=i:1 | f32:2,30,3 | i64:2,30,3 | 2761340349ed3dfb
+exp.v1 |  | f16:4,50 | f16:4,50 | 2908afea0e3b6a09
+sigmoid.v1 |  | f16:4,50 | f16:4,50 | d4fe16f503e6ce3a
+silu.v1 |  | f16:4,50 | f16:4,50 | 4598154530ad06b2
+tanh.v1 |  | f16:4,50 | f16:4,50 | deb7d17a18b01166
+cos.v1 |  | f16:4,50 | f16:4,50 | 2b6efd1c3f6e014f
+erf.v1 |  | f16:4,50 | f16:4,50 | 7e346616fae6a6d9
+gelu_erf.v1 |  | f16:4,50 | f16:4,50 | 997b3d58362915c2
+gelu_tanh.v1 |  | f16:4,50 | f16:4,50 | 1f6f1a249b4ebdcd
+matmul.v1 |  | f16:2,1,5,7 f16:1,3,7,70 | f16:2,3,5,70 | 556a2d6962808a61
+matmul.v1 |  | f16:5,70 f16:70,1 | f16:5,1 | bb6704dbd6ce6930
+linear.v1 |  | f16:3,9 f16:70,9 | f16:3,70 | 0fad0213fe166a37
+linear.v1 |  | f16:2,1,3,33 f16:130,33 f16:130 | f16:2,1,3,130 | b79efdeed7bd046d
+softmax.v1 |  | f16:6,70,3 | f16:6,70,3 | 0f46c740f3a62c90
+softmax.v1 | axis=i:0 | f16:6,70,3 | f16:6,70,3 | 2c48e10585d2a889
+softmax.v1 | axis=i:1 | f16:6,70,3 | f16:6,70,3 | 9d528c0372fd1b5f
+rms_norm.v1 |  | f16:3,40 | f16:3,40 | 79da46d7d3366dc6
+rms_norm.v1 | axis=i:1 epsilon=f:0.01 | f16:3,4,5 f16:4,5 | f16:3,4,5 | 77b0928ed31358fe
+layer_norm.v1 |  | f16:3,40 f16:40 | f16:3,40 | fb491fb9701995c3
+layer_norm.v1 | axis=i:-2 epsilon=f:0.001 | f16:3,4,5 f16:4,5 f16:4,5 | f16:3,4,5 | 2906aab74904db16
+mean.v1 | axes=l:0,-1 | f16:7,3,33 | f16:1,3,1 | cb878ccc6a8f7f6b
+cumsum.v1 | axis=i:1 | f16:3,17,5 | f16:3,17,5 | 7be6ff208148e349
+cumsum.v1 | axis=i:0 exclusive=i:1 | f16:3,17,5 | f16:3,17,5 | 4d663c790cb8b768
+cumsum.v1 | axis=i:-1 reverse=i:1 | f16:3,17,5 | f16:3,17,5 | 23bef055444b1fbf
+cumsum.v1 | axis=i:1 exclusive=i:1 reverse=i:1 | f16:3,17,5 | f16:3,17,5 | 62247856a45428b3
+conv2d.v1 |  | f16:2,3,9,8 f16:4,3,3,2 | f16:2,4,7,7 | 93d4b7444ac2de4b
+conv2d.v1 | strides=l:2,3 dilations=l:2,1 pads=l:1,2,3,0 groups=i:2 | f16:1,4,11,90 f16:6,2,3,4 f16:6 | f16:1,6,5,30 | f21df54eb7aacdb7
+conv2d.v1 | pads=l:1,1,1,1 groups=i:5 | f16:1,5,6,70 f16:5,1,3,3 f16:5 | f16:1,5,6,70 | bb12113d44c687d4
+conv2d.v1 | strides=l:1,2 pads=l:4,4,4,4 | f16:1,1,2,2 f16:1,1,2,2 | f16:1,1,9,5 | c3c285453d38d104
+swiglu.v1 |  | f16:3,40 f16:3,40 | f16:3,40 | 0643e4b094de3eb0
+geglu.v1 |  | f16:3,40 f16:3,1 | f16:3,40 | 82cd78ac6f2be409
+geglu.v1 | approximate=s:tanh | f16:3,40 f16:3,40 | f16:3,40 | 19d05af2f2a8776d
+attention.v1 |  | f16:1,3,4,16 f16:1,3,9,16 f16:1,3,9,16 | f16:1,3,4,16 | 50d6aced1bc1bd71
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f16:2,4,3,8 f16:2,2,5,8 f16:2,2,5,6 | f16:2,4,3,6 | e946ac320d8b2f8e
+attention.v1 | num_kv_heads=i:2 scale=f:0.3 softcap=f:5 | f16:2,4,3,8 f16:2,2,5,8 f16:2,2,5,6 bool:1,1,3,5 | f16:2,4,3,6 | 0fa7689c8c976c25
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f16:2,4,3,8 f16:2,2,5,8 f16:2,2,5,6 f16:2,1,1,5 | f16:2,4,3,6 | e3d006ecd561d21a
+attention.v2 | num_kv_heads=i:2 causal=i:1 | f16:2,4,3,8 f16:2,2,5,8 bf16:2,2,5,6 | f16:2,4,3,6 | efca3f12338fa584
+embedding.v1 |  | f16:9,16 i64:2,5@9 | f16:2,5,16 | 96a731b6d74b6f4b
+top_k.v1 | k=i:3 | f16:4,30 | f16:4,3 i64:4,3 | c802619a913b2f94 eb630a4ba71d1726
+top_k.v1 | k=i:7 axis=i:0 largest=i:0 | f16:30,4 | f16:7,4 i64:7,4 | 1f70a97b1b0e3898 b81d9d0fe2ab2175
+argsort.v1 | descending=i:1 axis=i:1 | f16:2,30,3 | i64:2,30,3 | 937aa27b6f84ad18
+exp.v1 |  | bf16:4,50 | bf16:4,50 | b86a3e462b46e079
+sigmoid.v1 |  | bf16:4,50 | bf16:4,50 | 7b38f06a6f06f5d1
+silu.v1 |  | bf16:4,50 | bf16:4,50 | 1cdafa23c74beba9
+tanh.v1 |  | bf16:4,50 | bf16:4,50 | bdf90cbfb5badc44
+cos.v1 |  | bf16:4,50 | bf16:4,50 | 28c6c8328b67dc51
+erf.v1 |  | bf16:4,50 | bf16:4,50 | 541bf63726b55ac1
+gelu_erf.v1 |  | bf16:4,50 | bf16:4,50 | 9ab27c51c4366e71
+gelu_tanh.v1 |  | bf16:4,50 | bf16:4,50 | 7491ed1315443660
+matmul.v1 |  | bf16:2,1,5,7 bf16:1,3,7,70 | bf16:2,3,5,70 | f20dd6338d445012
+matmul.v1 |  | bf16:5,70 bf16:70,1 | bf16:5,1 | e445f3e06fd42b73
+linear.v1 |  | bf16:3,9 bf16:70,9 | bf16:3,70 | c327e0a98a35d3a7
+linear.v1 |  | bf16:2,1,3,33 bf16:130,33 bf16:130 | bf16:2,1,3,130 | fe4eba33d2775454
+softmax.v1 |  | bf16:6,70,3 | bf16:6,70,3 | fce4a7c3608766cc
+softmax.v1 | axis=i:0 | bf16:6,70,3 | bf16:6,70,3 | 2f86b2890be03645
+softmax.v1 | axis=i:1 | bf16:6,70,3 | bf16:6,70,3 | ad8df24e4aa119fa
+rms_norm.v1 |  | bf16:3,40 | bf16:3,40 | 88eecc34303aac6c
+rms_norm.v1 | axis=i:1 epsilon=f:0.01 | bf16:3,4,5 bf16:4,5 | bf16:3,4,5 | b9c15de49075abb6
+layer_norm.v1 |  | bf16:3,40 bf16:40 | bf16:3,40 | ba94cfcbc9a166fa
+layer_norm.v1 | axis=i:-2 epsilon=f:0.001 | bf16:3,4,5 bf16:4,5 bf16:4,5 | bf16:3,4,5 | 501e2d279fcd3633
+mean.v1 | axes=l:0,-1 | bf16:7,3,33 | bf16:1,3,1 | 39dfadd4d3e5f470
+cumsum.v1 | axis=i:1 | bf16:3,17,5 | bf16:3,17,5 | db87fc18d050b6e4
+cumsum.v1 | axis=i:0 exclusive=i:1 | bf16:3,17,5 | bf16:3,17,5 | 2e1a66335758474d
+cumsum.v1 | axis=i:-1 reverse=i:1 | bf16:3,17,5 | bf16:3,17,5 | 14e538a66b7d513d
+cumsum.v1 | axis=i:1 exclusive=i:1 reverse=i:1 | bf16:3,17,5 | bf16:3,17,5 | 1494abb990d6ec42
+conv2d.v1 |  | bf16:2,3,9,8 bf16:4,3,3,2 | bf16:2,4,7,7 | d9c443b754d5b4c5
+conv2d.v1 | strides=l:2,3 dilations=l:2,1 pads=l:1,2,3,0 groups=i:2 | bf16:1,4,11,90 bf16:6,2,3,4 bf16:6 | bf16:1,6,5,30 | 90c2209e1f7f76a4
+conv2d.v1 | pads=l:1,1,1,1 groups=i:5 | bf16:1,5,6,70 bf16:5,1,3,3 bf16:5 | bf16:1,5,6,70 | de059d864404ab0f
+conv2d.v1 | strides=l:1,2 pads=l:4,4,4,4 | bf16:1,1,2,2 bf16:1,1,2,2 | bf16:1,1,9,5 | cdffa0bae1578091
+swiglu.v1 |  | bf16:3,40 bf16:3,40 | bf16:3,40 | b6dcafe7d33a3215
+geglu.v1 |  | bf16:3,40 bf16:3,1 | bf16:3,40 | c78b4d54163c4c2f
+geglu.v1 | approximate=s:tanh | bf16:3,40 bf16:3,40 | bf16:3,40 | b8e79822b3f0f341
+attention.v1 |  | bf16:1,3,4,16 bf16:1,3,9,16 bf16:1,3,9,16 | bf16:1,3,4,16 | 8e53dbf12c86900e
+attention.v1 | num_kv_heads=i:2 causal=i:1 | bf16:2,4,3,8 bf16:2,2,5,8 bf16:2,2,5,6 | bf16:2,4,3,6 | e78207ff6d08822b
+attention.v1 | num_kv_heads=i:2 scale=f:0.3 softcap=f:5 | bf16:2,4,3,8 bf16:2,2,5,8 bf16:2,2,5,6 bool:1,1,3,5 | bf16:2,4,3,6 | baab2f2ece8610fa
+attention.v1 | num_kv_heads=i:2 causal=i:1 | bf16:2,4,3,8 bf16:2,2,5,8 bf16:2,2,5,6 bf16:2,1,1,5 | bf16:2,4,3,6 | 9c15a34dd4390ba7
+attention.v2 | num_kv_heads=i:2 causal=i:1 | bf16:2,4,3,8 f16:2,2,5,8 bf16:2,2,5,6 | bf16:2,4,3,6 | 32a12100ca48c07c
+embedding.v1 |  | bf16:9,16 i64:2,5@9 | bf16:2,5,16 | a194688d743d35d5
+top_k.v1 | k=i:3 | bf16:4,30 | bf16:4,3 i64:4,3 | 2d123d2b3c9b3905 16c7a80ff4dbd80f
+top_k.v1 | k=i:7 axis=i:0 largest=i:0 | bf16:30,4 | bf16:7,4 i64:7,4 | 0c044a56412dee0b b7053b23710ac426
+argsort.v1 | descending=i:1 axis=i:1 | bf16:2,30,3 | i64:2,30,3 | 644023d66c646939
+exp.v1 |  | f64:4,50 | f64:4,50 | 616008d19bde69d6
+sigmoid.v1 |  | f64:4,50 | f64:4,50 | 41f0b228278ab8bb
+silu.v1 |  | f64:4,50 | f64:4,50 | ff45ee3161cfc2da
+tanh.v1 |  | f64:4,50 | f64:4,50 | 590624eb81aedb37
+cos.v1 |  | f64:4,50 | f64:4,50 | 75baf4e4bbbf6ad2
+erf.v1 |  | f64:4,50 | f64:4,50 | c48abe7c8c8386b6
+gelu_erf.v1 |  | f64:4,50 | f64:4,50 | 373c41c0fe70d9dc
+gelu_tanh.v1 |  | f64:4,50 | f64:4,50 | 14a3f63431c2bea4
+matmul.v1 |  | f64:2,1,5,7 f64:1,3,7,70 | f64:2,3,5,70 | 46cc21d64284ae85
+matmul.v1 |  | f64:5,70 f64:70,1 | f64:5,1 | 3f3bace53c0636ab
+linear.v1 |  | f64:3,9 f64:70,9 | f64:3,70 | 89b22f23cb91f048
+linear.v1 |  | f64:2,1,3,33 f64:130,33 f64:130 | f64:2,1,3,130 | 7a5e326cbe59f580
+softmax.v1 |  | f64:6,70,3 | f64:6,70,3 | 6c12574b32f92e09
+softmax.v1 | axis=i:0 | f64:6,70,3 | f64:6,70,3 | 5d037325d17f03e0
+softmax.v1 | axis=i:1 | f64:6,70,3 | f64:6,70,3 | 8cacec757ef8320a
+rms_norm.v1 |  | f64:3,40 | f64:3,40 | 230f6bb1ace230f5
+rms_norm.v1 | axis=i:1 epsilon=f:0.01 | f64:3,4,5 f64:4,5 | f64:3,4,5 | 4b4c80984ffa93e6
+layer_norm.v1 |  | f64:3,40 f64:40 | f64:3,40 | f60466dd0be52ca1
+layer_norm.v1 | axis=i:-2 epsilon=f:0.001 | f64:3,4,5 f64:4,5 f64:4,5 | f64:3,4,5 | 2a06762f1cf0a21e
+mean.v1 | axes=l:0,-1 | f64:7,3,33 | f64:1,3,1 | 5ea5cab318237180
+cumsum.v1 | axis=i:1 | f64:3,17,5 | f64:3,17,5 | 9a6a366fe05588d0
+cumsum.v1 | axis=i:0 exclusive=i:1 | f64:3,17,5 | f64:3,17,5 | 7384e0e82ec0eca1
+cumsum.v1 | axis=i:-1 reverse=i:1 | f64:3,17,5 | f64:3,17,5 | 600e8ce8aaee0c4d
+cumsum.v1 | axis=i:1 exclusive=i:1 reverse=i:1 | f64:3,17,5 | f64:3,17,5 | 2ac938f22f171e10
+conv2d.v1 |  | f64:2,3,9,8 f64:4,3,3,2 | f64:2,4,7,7 | 61d933cf249c5a6f
+conv2d.v1 | strides=l:2,3 dilations=l:2,1 pads=l:1,2,3,0 groups=i:2 | f64:1,4,11,90 f64:6,2,3,4 f64:6 | f64:1,6,5,30 | 3ae6d750c18f7739
+conv2d.v1 | pads=l:1,1,1,1 groups=i:5 | f64:1,5,6,70 f64:5,1,3,3 f64:5 | f64:1,5,6,70 | 5cff5f0b182b26b7
+conv2d.v1 | strides=l:1,2 pads=l:4,4,4,4 | f64:1,1,2,2 f64:1,1,2,2 | f64:1,1,9,5 | a92a5f112f6e66be
+swiglu.v1 |  | f64:3,40 f64:3,40 | f64:3,40 | d7676a12cb592a41
+geglu.v1 |  | f64:3,40 f64:3,1 | f64:3,40 | eb2b97d6e3abf295
+geglu.v1 | approximate=s:tanh | f64:3,40 f64:3,40 | f64:3,40 | e74b79e79a3974ff
+attention.v1 |  | f64:1,3,4,16 f64:1,3,9,16 f64:1,3,9,16 | f64:1,3,4,16 | 7c8e18cbd33def84
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f64:2,4,3,8 f64:2,2,5,8 f64:2,2,5,6 | f64:2,4,3,6 | 62594690433edce9
+attention.v1 | num_kv_heads=i:2 scale=f:0.3 softcap=f:5 | f64:2,4,3,8 f64:2,2,5,8 f64:2,2,5,6 bool:1,1,3,5 | f64:2,4,3,6 | 6d9bb07637df2b34
+attention.v1 | num_kv_heads=i:2 causal=i:1 | f64:2,4,3,8 f64:2,2,5,8 f64:2,2,5,6 f64:2,1,1,5 | f64:2,4,3,6 | f5bb078b49aac899
+attention.v2 | num_kv_heads=i:2 causal=i:1 | f64:2,4,3,8 f16:2,2,5,8 bf16:2,2,5,6 | f64:2,4,3,6 | 3f3f5a989b542a09
+embedding.v1 |  | f64:9,16 i64:2,5@9 | f64:2,5,16 | 1fb5e484a3952746
+top_k.v1 | k=i:3 | f64:4,30 | f64:4,3 i64:4,3 | 43fda0b618525c47 206cc88195f89d8c
+top_k.v1 | k=i:7 axis=i:0 largest=i:0 | f64:30,4 | f64:7,4 i64:7,4 | 4fc0acd50cd2b4bd 5466817c1ba7f498
+argsort.v1 | descending=i:1 axis=i:1 | f64:2,30,3 | i64:2,30,3 | fc2550dc245cb603
+rope.v1 |  | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | a4a89a7289bd2e28
+rope.v1 | theta=f:500 rotary_dims=i:8 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | b71eebaf32f15446
+rope.v1 | interleaved=i:1 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | 015e357be6cede72
+rope.v1 | interleaved=i:1 rotary_dims=i:4 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | a77b573eac653bc1
+rope.v1 | yarn_factor=f:4 yarn_original_context=i:64 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | 51fccffd97603f8b
+rope.v1 | yarn_factor=f:2.5 yarn_original_context=i:4096 yarn_beta_fast=f:16 yarn_beta_slow=f:2 yarn_attn_factor=f:1.1 interleaved=i:1 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | 56054d59d95b8031
+rope.v1 |  | f32:2,2,5,12 i32:1,5@100 | f32:2,2,5,12 | bfa27ac24ce95706
+rope.v2 | freq_scale=f:0.125 attn_factor=f:1.25 | f32:2,2,5,12 i64:2,5@5000 | f32:2,2,5,12 | 830c62ea4eaffe66
+rope.v2 |  | f32:2,2,5,12 i64:2,5@5000 f32:6 | f32:2,2,5,12 | 51de21b7c8334df6
+rope.v2 | rotary_dims=i:8 freq_scale=f:0.5 | f32:2,2,5,12 i64:2,5@5000 f64:4 | f32:2,2,5,12 | 388ffd46a30f16db
+dequant_matmul.v1 |  | f32:2,3,64 q8_0:70,64 | f32:2,3,70 | 0639fe3a3eb21a50
+dequant_matmul_a8.v1 |  | f32:3,32 q8_0:5,32 f32:5 | f32:3,5 | 521f2098cfd4a82a
+dequant_matmul.v1 |  | f32:2,3,64 q4_0:70,64 | f32:2,3,70 | c8a70c69d20dba94
+dequant_matmul_a8.v1 |  | f32:3,32 q4_0:5,32 f32:5 | f32:3,5 | 73a310234ecaa3be
+dequant_matmul.v1 |  | f32:2,3,64 f16:70,64 | f32:2,3,70 | a68f3fb399d63fea
+dequant_matmul_a8.v1 |  | f32:3,32 f16:5,32 f32:5 | f32:3,5 | 7b97c97a0216266a
+dequant_matmul.v1 |  | f32:2,3,64 bf16:70,64 | f32:2,3,70 | 8a1166ab9ee7fc0d
+dequant_matmul_a8.v1 |  | f32:3,32 bf16:5,32 f32:5 | f32:3,5 | c95835333c116437
+dequant_matmul.v1 |  | f32:2,3,64 f8_e4m3:70,64 | f32:2,3,70 | aef4835789f4b9c9
+dequant_matmul_a8.v1 |  | f32:3,32 f8_e4m3:5,32 f32:5 | f32:3,5 | 14d92d83c3a3d176
+dequant_matmul.v1 |  | f32:2,3,64 f8_e5m2:70,64 | f32:2,3,70 | ad30edb59f10fa53
+dequant_matmul_a8.v1 |  | f32:3,32 f8_e5m2:5,32 f32:5 | f32:3,5 | 83a02e83db58045e
+dequant_matmul_a8.v2 | block=i:256 | f32:3,32 q8_0:5,32 | f32:3,5 | 564237b07ec423d3
+rope.v1 |  | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | 2bc4d6200372026e
+rope.v1 | theta=f:500 rotary_dims=i:8 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | bb5d26f3327aa61a
+rope.v1 | interleaved=i:1 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | 4b3bb603a15062bf
+rope.v1 | interleaved=i:1 rotary_dims=i:4 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | eb8dda64e151845f
+rope.v1 | yarn_factor=f:4 yarn_original_context=i:64 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | 2b4f245040bdbd74
+rope.v1 | yarn_factor=f:2.5 yarn_original_context=i:4096 yarn_beta_fast=f:16 yarn_beta_slow=f:2 yarn_attn_factor=f:1.1 interleaved=i:1 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | 7f382f677b5293b3
+rope.v1 |  | f16:2,2,5,12 i32:1,5@100 | f16:2,2,5,12 | 978e64b9ed05702d
+rope.v2 | freq_scale=f:0.125 attn_factor=f:1.25 | f16:2,2,5,12 i64:2,5@5000 | f16:2,2,5,12 | c6c5dbf93712c3ff
+rope.v2 |  | f16:2,2,5,12 i64:2,5@5000 f32:6 | f16:2,2,5,12 | 20e85fa2666e2c55
+rope.v2 | rotary_dims=i:8 freq_scale=f:0.5 | f16:2,2,5,12 i64:2,5@5000 f64:4 | f16:2,2,5,12 | 2a4eaec16e6269fe
+dequant_matmul.v1 |  | f16:2,3,64 q8_0:70,64 | f16:2,3,70 | 4585a2179adc0db7
+dequant_matmul_a8.v1 |  | f16:3,32 q8_0:5,32 f16:5 | f16:3,5 | 0d7e073f766694d1
+dequant_matmul.v1 |  | f16:2,3,64 q4_0:70,64 | f16:2,3,70 | 606c1e0d61d04cad
+dequant_matmul_a8.v1 |  | f16:3,32 q4_0:5,32 f16:5 | f16:3,5 | a41a56bf99c886a9
+dequant_matmul.v1 |  | f16:2,3,64 f16:70,64 | f16:2,3,70 | 1f66c2110e4d03c9
+dequant_matmul_a8.v1 |  | f16:3,32 f16:5,32 f16:5 | f16:3,5 | bcc07c4457316bff
+dequant_matmul.v1 |  | f16:2,3,64 bf16:70,64 | f16:2,3,70 | 826e603b9382f4de
+dequant_matmul_a8.v1 |  | f16:3,32 bf16:5,32 f16:5 | f16:3,5 | fce1f2e491f51b42
+dequant_matmul.v1 |  | f16:2,3,64 f8_e4m3:70,64 | f16:2,3,70 | 562513ab717e7428
+dequant_matmul_a8.v1 |  | f16:3,32 f8_e4m3:5,32 f16:5 | f16:3,5 | 7cfa49e242800cbf
+dequant_matmul.v1 |  | f16:2,3,64 f8_e5m2:70,64 | f16:2,3,70 | 74f913f125efe4b3
+dequant_matmul_a8.v1 |  | f16:3,32 f8_e5m2:5,32 f16:5 | f16:3,5 | 2b062e33b2f518c3
+dequant_matmul_a8.v2 | block=i:256 | f16:3,32 q8_0:5,32 | f16:3,5 | d563acf13872ad9e
+rope.v1 |  | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | 7df63aaefea337d5
+rope.v1 | theta=f:500 rotary_dims=i:8 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | de550099dfd74427
+rope.v1 | interleaved=i:1 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | b6107cc1c1f01194
+rope.v1 | interleaved=i:1 rotary_dims=i:4 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | 44f6b6c9b9c72c17
+rope.v1 | yarn_factor=f:4 yarn_original_context=i:64 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | 43a20b5e8dc1a430
+rope.v1 | yarn_factor=f:2.5 yarn_original_context=i:4096 yarn_beta_fast=f:16 yarn_beta_slow=f:2 yarn_attn_factor=f:1.1 interleaved=i:1 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | 68a98572cbfceecc
+rope.v1 |  | bf16:2,2,5,12 i32:1,5@100 | bf16:2,2,5,12 | 161b0d626bd01bdd
+rope.v2 | freq_scale=f:0.125 attn_factor=f:1.25 | bf16:2,2,5,12 i64:2,5@5000 | bf16:2,2,5,12 | 21dd9babfefdf9f8
+rope.v2 |  | bf16:2,2,5,12 i64:2,5@5000 f32:6 | bf16:2,2,5,12 | 603aa6649200ed28
+rope.v2 | rotary_dims=i:8 freq_scale=f:0.5 | bf16:2,2,5,12 i64:2,5@5000 f64:4 | bf16:2,2,5,12 | 548819012bc2476b
+dequant_matmul.v1 |  | bf16:2,3,64 q8_0:70,64 | bf16:2,3,70 | 4d009c44c47696fb
+dequant_matmul_a8.v1 |  | bf16:3,32 q8_0:5,32 bf16:5 | bf16:3,5 | 53bce4c7b2f1f2f8
+dequant_matmul.v1 |  | bf16:2,3,64 q4_0:70,64 | bf16:2,3,70 | f9a21e7a0629194d
+dequant_matmul_a8.v1 |  | bf16:3,32 q4_0:5,32 bf16:5 | bf16:3,5 | 723eb713a2a2dd72
+dequant_matmul.v1 |  | bf16:2,3,64 f16:70,64 | bf16:2,3,70 | d30662cb878a2e79
+dequant_matmul_a8.v1 |  | bf16:3,32 f16:5,32 bf16:5 | bf16:3,5 | a6047c1ce5fd59b7
+dequant_matmul.v1 |  | bf16:2,3,64 bf16:70,64 | bf16:2,3,70 | fbbeb0e0ccc3bf11
+dequant_matmul_a8.v1 |  | bf16:3,32 bf16:5,32 bf16:5 | bf16:3,5 | 2beec3d7bc78769b
+dequant_matmul.v1 |  | bf16:2,3,64 f8_e4m3:70,64 | bf16:2,3,70 | 1831dca17e7df8cd
+dequant_matmul_a8.v1 |  | bf16:3,32 f8_e4m3:5,32 bf16:5 | bf16:3,5 | d40acb01fc6c1f6a
+dequant_matmul.v1 |  | bf16:2,3,64 f8_e5m2:70,64 | bf16:2,3,70 | d9268c477ec5b441
+dequant_matmul_a8.v1 |  | bf16:3,32 f8_e5m2:5,32 bf16:5 | bf16:3,5 | 2dddb4ae3a9b8d85
+dequant_matmul_a8.v2 | block=i:256 | bf16:3,32 q8_0:5,32 | bf16:3,5 | 883adb78a0fd846c
+embedding.v1 |  | q8_0:9,64 i32:7@9 | f32:7,64 | f4ba6b7c6bb9ee15
+embedding.v1 |  | q8_0:9,64 i32:7@9 | bf16:7,64 | dbef0226a0f4e8c2
+embedding.v1 |  | q4_0:9,64 i32:7@9 | f32:7,64 | 96bb0b1de53c7c75
+embedding.v1 |  | q4_0:9,64 i32:7@9 | bf16:7,64 | b8d46fa1104c3238
+embedding.v1 |  | f8_e4m3:9,64 i32:7@9 | f32:7,64 | f52253ae0c875cae
+embedding.v1 |  | f8_e4m3:9,64 i32:7@9 | bf16:7,64 | 8add39995219c58d
+embedding.v1 |  | f8_e5m2:9,64 i32:7@9 | f32:7,64 | 12fab05ac1b8a98c
+embedding.v1 |  | f8_e5m2:9,64 i32:7@9 | bf16:7,64 | f3802b15a5c0b33d
+matmul.v1 |  | i8:3,1,5,7 i8:1,2,7,6 | i8:3,2,5,6 | f6404f144c5178af
+cumsum.v1 | axis=i:0 | i8:40,3 | i8:40,3 | ab82ac790055f2c2
+top_k.v1 | k=i:5 | i8:3,200 | i8:3,5 i64:3,5 | 7dfb7ad7bac9a996 e6ba27934b6f779d
+argsort.v1 |  | i8:3,200 | i64:3,200 | 5256825bc3407f00
+matmul.v1 |  | u8:3,1,5,7 u8:1,2,7,6 | u8:3,2,5,6 | 874174c60907d242
+cumsum.v1 | axis=i:0 | u8:40,3 | u8:40,3 | 9b73ec2e07501953
+top_k.v1 | k=i:5 | u8:3,200 | u8:3,5 i64:3,5 | e53b52c3bdcb51a2 f44b57c700f0f6e3
+argsort.v1 |  | u8:3,200 | i64:3,200 | ddaa982a381e4c47
+matmul.v1 |  | i16:3,1,5,7 i16:1,2,7,6 | i16:3,2,5,6 | 1a45702228123145
+cumsum.v1 | axis=i:0 | i16:40,3 | i16:40,3 | 094f8f9bca7b7291
+top_k.v1 | k=i:5 | i16:3,200 | i16:3,5 i64:3,5 | c5ac26c46daccb0c 3a17f3fdf34fe06e
+argsort.v1 |  | i16:3,200 | i64:3,200 | f77642921da65d96
+matmul.v1 |  | u16:3,1,5,7 u16:1,2,7,6 | u16:3,2,5,6 | 4cb594244e698d35
+cumsum.v1 | axis=i:0 | u16:40,3 | u16:40,3 | 0fa379612052fba0
+top_k.v1 | k=i:5 | u16:3,200 | u16:3,5 i64:3,5 | 4f0c6a7c12f167f1 d4f7c07e11748a6a
+argsort.v1 |  | u16:3,200 | i64:3,200 | 8b78012df9b38bbc
+matmul.v1 |  | i32:3,1,5,7 i32:1,2,7,6 | i32:3,2,5,6 | 3ab9b78957bf2780
+cumsum.v1 | axis=i:0 | i32:40,3 | i32:40,3 | 7858f0e934a2bcf0
+top_k.v1 | k=i:5 | i32:3,200 | i32:3,5 i64:3,5 | 0b464c7be5e89477 68f87723a2f0ee6b
+argsort.v1 |  | i32:3,200 | i64:3,200 | 9d7331ab28dacbc7
+matmul.v1 |  | u32:3,1,5,7 u32:1,2,7,6 | u32:3,2,5,6 | b7f3cd18a3d7c263
+cumsum.v1 | axis=i:0 | u32:40,3 | u32:40,3 | e643f04df7b835fc
+top_k.v1 | k=i:5 | u32:3,200 | u32:3,5 i64:3,5 | bfd0d9fcf716f645 5ed8d7abb7bad978
+argsort.v1 |  | u32:3,200 | i64:3,200 | 5d7c42f774cea63e
+matmul.v1 |  | i64:3,1,5,7 i64:1,2,7,6 | i64:3,2,5,6 | ac3bb0ee4819aa56
+cumsum.v1 | axis=i:0 | i64:40,3 | i64:40,3 | 476daca80c076213
+top_k.v1 | k=i:5 | i64:3,200 | i64:3,5 i64:3,5 | 75d0391e2b090439 2aab406216637152
+argsort.v1 |  | i64:3,200 | i64:3,200 | 43a9dbe5c6967aee
+matmul.v1 |  | u64:3,1,5,7 u64:1,2,7,6 | u64:3,2,5,6 | f25d6e7c1cee08c1
+cumsum.v1 | axis=i:0 | u64:40,3 | u64:40,3 | 98d4524242c42d09
+top_k.v1 | k=i:5 | u64:3,200 | u64:3,5 i64:3,5 | 771a9aa17ac7c4eb de52c05543ea7f56
+argsort.v1 |  | u64:3,200 | i64:3,200 | 0961a9b368014c33

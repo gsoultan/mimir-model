@@ -7,6 +7,8 @@
 )]
 #![allow(dead_code)]
 
+pub mod graphs;
+
 use mim::{DType, Writer, LARGE_TENSOR_THRESHOLD};
 
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
