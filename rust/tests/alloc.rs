@@ -246,6 +246,29 @@ fn warm_paths_allocate_nothing() {
         assert_eq!(n, 0, "running {name} allocated {n} times");
     }
 
+    // Tokenizers, with an encoder and buffers that have grown once: words it
+    // remembers, words it does not, and one too long to remember.
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let word = "abc".repeat(1000);
+    for name in ["llama", "qwen2", "spm-inner-marks", "bpe-llama-bpe"] {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/tokenizer/");
+        let bytes = mim::read(format!("{root}{name}.mim")).unwrap();
+        let file = File::parse(&bytes).unwrap();
+        let tok = mim::Tokenizer::new(&file.metadata().unwrap()).unwrap();
+        let mut encoder = mim::tokenizer::Encoder::new();
+        let (mut ids, mut back) = (vec![], vec![]);
+        let mut run = || {
+            for s in [&text, &word] {
+                ids.clear();
+                tok.encode(s, true, &mut encoder, &mut ids).unwrap();
+                back.clear();
+                tok.decode(&ids, &mut back);
+            }
+        };
+        run();
+        assert_eq!(allocs(run), 0, "tokenizing with {name} allocated");
+    }
+
     // A failed parse allocates only its error message.
     let mut bad = sample.clone();
     bad[0] = b'X';

@@ -45,7 +45,9 @@ pub mod metadata;
 mod quant;
 mod sha256;
 mod sha256_hw;
+mod sign;
 mod tensor;
+pub mod tokenizer;
 pub mod training;
 mod writer;
 
@@ -53,8 +55,8 @@ pub use adapter::{is_adapter, lora_metadata, Lora, LoraLayer};
 pub use dtype::{byte_size, DType};
 pub use error::{Code, Error, Result};
 pub use file::{
-    parse_preamble, parse_sections, read, File, Preamble, Scratch, Section, Sections, Shape,
-    TensorInfo,
+    parse_preamble, parse_sections, read, read_outline, File, Preamble, Scratch, Section, Sections,
+    Shape, TensorInfo,
 };
 pub use float::{
     bf16_to_f32, e2m1_to_f32, e8m0_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f8_e4m3_to_f32,
@@ -65,6 +67,8 @@ pub use graph::{AttrValue, Graph, GraphBuf, GraphScratch, Opcode, ValueKind};
 pub use metadata::{Metadata, MetadataView, Value, ValueRef};
 pub use quant::{dequantize, dequantize_par, quantize, PARALLEL_DEQUANTIZE_MIN};
 pub use sha256::Sha256;
+pub use sign::Signature;
 pub use tensor::{tensor_size, Tensor, TensorMut, TensorRef};
+pub use tokenizer::Tokenizer;
 pub use training::{Training, TrainingBuf, TrainingScratch};
 pub use writer::Writer;

@@ -704,6 +704,37 @@ fn check_row(r: &Row, name: &[u8]) -> Result<(DType, Shape, u64, u64)> {
     Ok((dtype, shape, off, n))
 }
 
+/// Reads all of a file but its weights, which are left as zeros. Parsed, the
+/// result has everything else of the file, so what a model is can be found
+/// out without waiting for its tensors, or having the memory for them: an
+/// operating system that gives out zeroed memory as it is written to, as
+/// most do, gives none for the weights.
+///
+/// The hash of the weights section does not match, of course.
+pub fn read_outline(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut head = Vec::new();
+    f.by_ref().take(PREAMBLE_SIZE).read_to_end(&mut head)?;
+    let pre = parse_preamble(&head, size)?;
+    let len = crate::bytes::to_usize(size)?;
+    // Ask first: making a zeroed vector aborts when there is no memory.
+    if Vec::<u8>::new().try_reserve_exact(len).is_err() {
+        bail!(OverBudget, "cannot allocate {size} bytes");
+    }
+    let mut all = vec![0; len];
+    let weights = pre.data_offset..pre.data_offset.saturating_add(pre.data_length).min(size);
+    for (from, to) in [(0, weights.start), (weights.end, size)] {
+        let (from, to) = (from as usize, to as usize);
+        if let Some(part) = all.get_mut(from..to) {
+            f.seek(SeekFrom::Start(from as u64))?;
+            f.read_exact(part)?;
+        }
+    }
+    Ok(all)
+}
+
 /// Reads a whole file into memory. Parse the result with [`File::parse`].
 pub fn read(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
     Ok(std::fs::read(path)?)
