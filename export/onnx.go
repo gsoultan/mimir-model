@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	mim "github.com/gsoultan/mimir-model"
+	"github.com/gsoultan/mimir-model/ref"
 )
 
 // The ONNX version written: opset 18 of the default domain, the first that
@@ -35,6 +36,9 @@ const (
 	maxInline = 4096
 	// maxInlineDepth bounds the nesting of model-local composites.
 	maxInlineDepth = 64
+	// maxOps bounds the ops written, since composites that call one another
+	// can stand for far more of them than the file holds.
+	maxOps = 1 << 20
 )
 
 // onnxTypes maps mim dtypes to ONNX TensorProto data types.
@@ -83,6 +87,7 @@ func ONNX(w io.Writer, f *mim.File) (int64, error) {
 		deq:  map[uint32]string{},
 		ks:   map[string]string{},
 		syms: map[int]symSource{},
+		next: map[string]int{},
 	}
 	main := g.Main()
 	top := &scope{env: map[uint32]string{}}
@@ -175,14 +180,18 @@ type onnxExporter struct {
 	ks    map[string]string // scalar constants by dtype and value
 	syms  map[int]symSource // where each symbolic dimension can be read
 	calls int               // inlined composites, for name prefixes
+	ops   int               // ops written
+	next  map[string]int    // the suffix to try next for a name taken
 }
 
 // fresh returns base, or base with a suffix if that name is taken.
 func (e *onnxExporter) fresh(base string) string {
 	name := base
-	for i := 2; e.used[name]; i++ {
+	i := max(e.next[base], 2)
+	for ; e.used[name]; i++ {
 		name = fmt.Sprintf("%s_%d", base, i)
 	}
+	e.next[base] = i
 	e.used[name] = true
 	return name
 }
@@ -273,13 +282,19 @@ func (e *onnxExporter) initializer(name string, dt mim.DType, shape []uint64, ra
 
 // k returns a scalar initializer holding v in dtype dt.
 func (e *onnxExporter) k(v float64, dt mim.DType) (string, error) {
-	key := fmt.Sprintf("%s:%v", dt, v)
-	if n, ok := e.ks[key]; ok {
-		return n, nil
-	}
+	return e.scalar(mim.Attr{Type: mim.AttrFloat, Float: v}, dt)
+}
+
+// scalar returns a scalar initializer holding the value attribute v of a
+// const or pad op in dtype dt.
+func (e *onnxExporter) scalar(v mim.Attr, dt mim.DType) (string, error) {
 	raw, err := scalarBytes(dt, v)
 	if err != nil {
 		return "", err
+	}
+	key := fmt.Sprintf("%s:%x", dt, raw)
+	if n, ok := e.ks[key]; ok {
+		return n, nil
 	}
 	n := e.fresh("_k")
 	e.ks[key] = n
@@ -299,38 +314,23 @@ func (e *onnxExporter) int64s(v []int64) string {
 }
 
 // scalarBytes encodes v in dtype dt, as const and pad do (spec/primitives.md
-// section 5.32).
-func scalarBytes(dt mim.DType, v float64) ([]byte, error) {
-	b := make([]byte, 8)
-	switch dt {
-	case mim.F32:
-		binary.LittleEndian.PutUint32(b, math.Float32bits(float32(v)))
-		return b[:4], nil
-	case mim.F64:
-		binary.LittleEndian.PutUint64(b, math.Float64bits(v))
-		return b, nil
-	case mim.F16:
-		binary.LittleEndian.PutUint16(b, mim.F32ToF16(float32(v)))
-		return b[:2], nil
-	case mim.BF16:
-		binary.LittleEndian.PutUint16(b, mim.F32ToBF16(float32(v)))
-		return b[:2], nil
-	case mim.I8, mim.U8, mim.Bool:
-		return []byte{byte(int64(v))}, nil
-	case mim.I16, mim.U16:
-		binary.LittleEndian.PutUint16(b, uint16(int64(v)))
-		return b[:2], nil
-	case mim.I32, mim.U32:
-		binary.LittleEndian.PutUint32(b, uint32(int64(v)))
-		return b[:4], nil
-	case mim.I64:
-		binary.LittleEndian.PutUint64(b, uint64(int64(v)))
-		return b, nil
-	case mim.U64:
-		binary.LittleEndian.PutUint64(b, uint64(v))
-		return b, nil
+// section 5.32): rounded once to a float dtype, and refused if an integer
+// dtype does not hold it.
+func scalarBytes(dt mim.DType, v mim.Attr) ([]byte, error) {
+	v.Key = "value"
+	t, err := ref.Eval(mim.OpConst, []mim.Attr{v}, nil, dt, []int{})
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("onnx: no constant of dtype %s", dt)
+	return t.Data, nil
+}
+
+// value returns the value attribute of a const or pad op, 0 if it has none.
+func value(op *mim.Op) mim.Attr {
+	if a := attr(op, "value"); a != nil {
+		return *a
+	}
+	return mim.Attr{Type: mim.AttrFloat}
 }
 
 // shapeTensor returns an int64 tensor holding shape, computed at run time
@@ -454,6 +454,9 @@ func (e *onnxExporter) valueInfo(name string, v mim.Value) (*pb, error) {
 // subgraph writes ops in scope s.
 func (e *onnxExporter) subgraph(s *scope, ops []mim.Op, depth int) error {
 	for i := range ops {
+		if e.ops++; e.ops > maxOps {
+			return fmt.Errorf("onnx: the graph takes more than %d ops with its composites inlined", maxOps)
+		}
 		if err := e.op(s, &ops[i], depth); err != nil {
 			name := ops[i].Opcode.String()
 			if ops[i].Opcode == mim.OpCall {
@@ -577,6 +580,9 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 	if len(op.Outputs) != 1 {
 		return fmt.Errorf("%d outputs", len(op.Outputs))
 	}
+	if op.Opcode >= mim.OpNeg && op.Opcode <= mim.OpDequantize && len(op.Inputs) != ref.NumInputs(op.Opcode) {
+		return fmt.Errorf("%d inputs, want %d", len(op.Inputs), ref.NumInputs(op.Opcode))
+	}
 	outID := op.Outputs[0]
 	ov := e.g.Values[outID]
 	if op.Opcode != mim.OpDequantize {
@@ -683,7 +689,7 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 		for i := 0; i < r; i++ {
 			pads[i], pads[r+i] = p[2*i], p[2*i+1]
 		}
-		v, err := e.k(attrFloat(op, "value", 0), dt)
+		v, err := e.scalar(value(op), dt)
 		if err != nil {
 			return err
 		}
@@ -691,6 +697,9 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 	case mim.OpShrink:
 		begin := attrInts(op, "begin", nil)
 		end := append([]int64(nil), attrInts(op, "end", nil)...)
+		if len(begin) != len(end) {
+			return fmt.Errorf("%d begins and %d ends", len(begin), len(end))
+		}
 		axes := make([]int64, len(begin))
 		for i := range end {
 			if end[i] == -1 {
@@ -702,10 +711,7 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 	case mim.OpGather:
 		e.node("Gather", in, out(), aInt("axis", attrInt(op, "axis", 0)))
 	case mim.OpConst:
-		v := attrFloat(op, "value", 0)
-		if a := attr(op, "value"); a != nil && a.Type == mim.AttrInt {
-			v = float64(a.Int)
-		}
+		v := value(op)
 		var elems int64 = 1
 		lit := true
 		dims := make([]uint64, len(ov.Shape))
@@ -714,7 +720,11 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 				lit = false
 				break
 			}
-			elems *= int64(d)
+			if d > 0 && elems > maxInline {
+				elems = maxInline + 1 // enough to know, and no overflow
+			} else {
+				elems *= int64(min(d, maxInline+1))
+			}
 			dims[i] = uint64(d)
 		}
 		if lit && elems <= maxInline {
@@ -729,7 +739,7 @@ func (e *onnxExporter) op(s *scope, op *mim.Op, depth int) error {
 			e.initializer(e.name(s, outID), ov.DType, dims, raw)
 			return nil
 		}
-		k, err := e.k(v, ov.DType)
+		k, err := e.scalar(v, ov.DType)
 		if err != nil {
 			return err
 		}

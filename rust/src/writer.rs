@@ -273,54 +273,66 @@ impl<'a> Writer<'a> {
     /// directory, synced to disk, then renamed over `path`. A crash leaves
     /// the old file or the new one, never a partial one.
     pub fn write_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
-        // A name no other writer picks: this process, this moment, and a
-        // retry counter in case it exists anyway.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let mut created = None;
-        for attempt in 0..64u32 {
-            let tmp = dir.join(format!(
-                ".mim-{stem}-{}-{nanos}-{attempt}",
-                std::process::id()
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-            {
-                Ok(f) => {
-                    created = Some((tmp, f));
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let Some((tmp, file)) = created else {
-            bail!(Io, "could not create a temporary file in {}", dir.display());
-        };
-        let result = (|| -> Result<()> {
-            let mut bw = io::BufWriter::with_capacity(1 << 20, &file);
-            self.write_to(&mut bw)?;
-            bw.flush()?;
-            drop(bw);
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        let result = result.and_then(|()| Ok(std::fs::rename(&tmp, path)?));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        create(path.as_ref(), |w| self.write_to(w)).map(|_| ())
     }
+}
+
+/// Makes a file with what `write` writes. It appears under its name when it
+/// is complete; until then, and if anything fails, whatever has that name
+/// stays.
+pub(crate) fn create<T>(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<&std::fs::File>) -> Result<T>,
+) -> Result<T> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    // A name no other writer picks: this process, this moment, and a
+    // retry counter in case it exists anyway.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut created = None;
+    for attempt in 0..64u32 {
+        let tmp = dir.join(format!(
+            ".mim-{stem}-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some((tmp, file)) = created else {
+        bail!(Io, "could not create a temporary file in {}", dir.display());
+    };
+    let result = (|| {
+        let mut bw = io::BufWriter::with_capacity(1 << 20, &file);
+        let done = write(&mut bw)?;
+        bw.flush()?;
+        drop(bw);
+        file.sync_all()?;
+        Ok(done)
+    })();
+    drop(file);
+    let result = result.and_then(|done| {
+        std::fs::rename(&tmp, path)?;
+        Ok(done)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 struct HashWriter(Sha256);

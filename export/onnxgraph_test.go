@@ -83,11 +83,23 @@ func (b *gb) weight(name string, dt mim.DType, shape ...uint64) uint32 {
 		for i := range v {
 			binary.LittleEndian.PutUint32(data[4*i:], uint32(i*3%int(shape[0]+1)))
 		}
+	case mim.F64, mim.F8E5M2:
+		x, err := ref.New(dt, ints(shape))
+		if err != nil {
+			panic(err)
+		}
+		for i := range v {
+			x.SetBits(i, ref.RoundFloat(dt, float64(v[i]), false))
+		}
+		data = x.Data
 	default:
 		size, _ := mim.ByteSize(dt, shape)
 		data = make([]byte, size)
 		if err := mim.Quantize(dt, v, data); err != nil {
-			panic(err)
+			// There is no encoder. No scale made of such bytes is large.
+			for i := range data {
+				data[i] = byte(b.rng.Intn(0x40))
+			}
 		}
 	}
 	id := b.val(dt, mim.KindWeight, dims...)
@@ -124,12 +136,22 @@ func aD(k string, v mim.DType) mim.Attr {
 }
 func aIs(k string, v ...int64) mim.Attr { return mim.Attr{Key: k, Type: mim.AttrInts, Ints: v} }
 
+func ints(shape []uint64) []int {
+	v := make([]int, len(shape))
+	for i, d := range shape {
+		v[i] = int(d)
+	}
+	return v
+}
+
 func dims(d ...mim.Dim) []mim.Dim { return d }
 
 // coverageGraph builds a graph that reaches every primitive the exporter
 // maps and the composites the executor runs, except conv2d, which
 // TestONNXTinyCNN covers. TestONNXComposites covers the rest.
-func coverageGraph(t *testing.T) *mim.File {
+func coverageGraph(t *testing.T) *mim.File { return toMim(t, coverageSource(t)) }
+
+func coverageSource(t *testing.T) *importer.Source {
 	b := newGB()
 	B := b.sym("batch", 8)
 	F32, I32 := mim.F32, mim.I32
@@ -203,7 +225,7 @@ func coverageGraph(t *testing.T) *mim.File {
 	if err := b.g.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	return toMim(t, b.src)
+	return b.src
 }
 
 type jsonTensor struct {

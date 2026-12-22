@@ -84,6 +84,9 @@ pub enum Code {
     /// An importer cannot convert its source: it is malformed, or holds
     /// something that is not supported. Not an error of a mim file.
     BadSource,
+    /// The format to export to cannot hold the model. Not an error of a mim
+    /// file.
+    NoForm,
     /// An I/O error outside the format (reading or writing a file).
     Io,
 }
@@ -129,6 +132,7 @@ impl Code {
             Code::OverBudget => "over-budget",
             Code::Stopped => "stopped",
             Code::BadSource => "bad-source",
+            Code::NoForm => "no-form",
             Code::Io => "io",
         }
     }

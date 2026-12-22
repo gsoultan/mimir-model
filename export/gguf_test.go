@@ -15,6 +15,7 @@ package export
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -163,5 +164,47 @@ func TestGGUFRejects(t *testing.T) {
 	}
 	if _, err := GGUF(&bytes.Buffer{}, f); err == nil || !strings.Contains(err.Error(), "no type for") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// BenchmarkExport times what rust/benches/import.rs does.
+func BenchmarkExport(b *testing.B) {
+	read := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join("..", "testdata", filepath.FromSlash(name)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		return data
+	}
+	src, err := importer.ParseGGUF(read("llama/tiny-q4km.gguf"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	w := mim.NewWriter()
+	if err := src.AddTo(w); err != nil {
+		b.Fatal(err)
+	}
+	var llama bytes.Buffer
+	if _, err := w.WriteTo(&llama); err != nil {
+		b.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		file  []byte
+		write func(io.Writer, *mim.File) (int64, error)
+	}{{"gguf", llama.Bytes(), GGUF}, {"onnx", read("onnx/tiny-cnn.mim"), ONNX}} {
+		f, err := mim.Parse(c.file)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var out bytes.Buffer
+				if _, err := c.write(&out, f); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

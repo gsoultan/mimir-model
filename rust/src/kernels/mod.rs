@@ -239,7 +239,12 @@ fn constant(a: &Attrs<'_>, out: &mut TensorMut<'_>) -> Result<()> {
 
 /// Converts the `value` attribute of const and pad to one element
 /// (section 5.32): its bytes, and how many there are.
-fn scalar(op: Opcode, i: usize, dt: DType, v: AttrValue<'_>) -> Result<([u8; 8], usize)> {
+pub(crate) fn scalar(
+    op: Opcode,
+    i: usize,
+    dt: DType,
+    v: AttrValue<'_>,
+) -> Result<([u8; 8], usize)> {
     // Which i64 and f64 values an integer dtype holds exactly.
     let exact = elementwise::with_int!(dt, T, U => match v {
         AttrValue::Int(v) => T::try_from(v).is_ok(),

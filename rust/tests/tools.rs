@@ -1,5 +1,6 @@
-//! Runs `mim-import` on the files of `testdata/import`. That the files it
-//! writes are the Go tool's is checked in `import.rs`, on the library.
+//! Runs `mim-import` and `mim-export` on files of `testdata`. That what they
+//! write is what the Go tools write is checked in `import.rs` and
+//! `export.rs`, on the library.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -7,6 +8,7 @@
     clippy::indexing_slicing
 )]
 
+use mim::export::{gguf, onnx};
 use mim::import::{build_llama, parse, parse_onnx, LlamaOptions};
 use mim::File;
 use std::path::{Path, PathBuf};
@@ -173,4 +175,53 @@ fn refuses_what_it_cannot_do() {
     }
     assert!(!dir.join("tiny.mim").exists());
     assert!(!dir.join("bad.mim").exists());
+}
+
+#[test]
+fn exports_files() {
+    let dir = folder("exports_files");
+    let cnn = format!("{ROOT}onnx/tiny-cnn.mim");
+    let export = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mim-export"));
+        c.current_dir(&dir).args(args).output().unwrap()
+    };
+    let bytes = std::fs::read(&cnn).unwrap();
+    let file = File::parse(&bytes).unwrap();
+    let (mut a, mut b) = (vec![], vec![]);
+    gguf(&file, &mut a).unwrap();
+    onnx(&file, &mut b).unwrap();
+    for (args, name, want) in [
+        (&["-o", "cnn.ONNX", &cnn][..], "cnn.ONNX", &b),
+        (&["--o=cnn.gguf", &cnn], "cnn.gguf", &a),
+        (&["-format=gguf", "-o", "cnn.bin", &cnn], "cnn.bin", &a),
+    ] {
+        let out = export(args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            text(&out).1.starts_with(&format!("wrote {name} (")),
+            "{out:?}"
+        );
+        assert_eq!(&std::fs::read(dir.join(name)).unwrap(), want);
+    }
+    let signed = format!("{ROOT}signed.mim");
+    let mut bad = bytes.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.join("bad.mim"), bad).unwrap();
+    for (args, code, want) in [
+        (&[][..], 2, "usage"),
+        (&["-o", "x.gguf"], 2, "usage"),
+        (&["-o", "x.gguf", "a", "b"], 2, "usage"),
+        (&["-o", "x.txt", &cnn], 2, "unknown format \"txt\""),
+        (&["-what", &cnn], 2, "unknown flag -what"),
+        (&["-o"], 2, "needs a value"),
+        (&["-o", "x.gguf", "none.mim"], 1, "none.mim"),
+        (&["-o", "x.gguf", "bad.mim"], 1, "hash-mismatch"),
+        (&["-o", "x.onnx", &signed], 1, "has variables"),
+        (&["-o", "signed.gguf", &signed], 0, "cannot check yet"),
+    ] {
+        let out = export(args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert!(text(&out).1.contains(want), "{args:?}: {out:?}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
 }
