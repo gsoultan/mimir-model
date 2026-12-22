@@ -237,7 +237,7 @@ pub fn parse_preamble(b: &[u8], size: u64) -> Result<Preamble> {
             p.index_length
         );
     }
-    if p.index_offset < PREAMBLE_SIZE || p.index_offset % SECTION_ALIGNMENT != 0 {
+    if p.index_offset < PREAMBLE_SIZE || !p.index_offset.is_multiple_of(SECTION_ALIGNMENT) {
         bail!(Misaligned, "index offset {}", p.index_offset);
     }
     if !in_bounds(p.index_offset, p.index_length, p.file_length) {
@@ -400,7 +400,7 @@ impl<'a> File<'a> {
                 if s.offset != p.data_offset || s.length != p.data_length {
                     bail!(BadLength, "weights section disagrees with preamble");
                 }
-            } else if s.offset % SECTION_ALIGNMENT != 0 {
+            } else if !s.offset.is_multiple_of(SECTION_ALIGNMENT) {
                 bail!(Misaligned, "section {i} offset {}", s.offset);
             }
             regions.push((s.offset, s.length, s.kind.name()));

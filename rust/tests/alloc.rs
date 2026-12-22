@@ -232,6 +232,15 @@ fn warm_paths_allocate_nothing() {
     };
     build_llama(&mut s, &o).unwrap();
     models.push(("tiny-q4km".into(), s.to_vec(true).unwrap()));
+    // Steps long enough to be shared by threads.
+    let mut b = common::graphs::Build::new();
+    let shape: (DType, &[i64]) = (DType::F32, &[200, 200]);
+    let x = b.input(0, "x", shape.0, shape.1);
+    let y = b.call(0, "matmul.v1", &[x, x], shape, vec![]);
+    let y = b.call(0, "linear.v1", &[y, x], shape, vec![]);
+    let y = b.call(0, "swiglu.v1", &[y, x], shape, vec![]);
+    b.output(0, "y", y);
+    models.push(("products".into(), b.bytes()));
     for ((name, bytes), fast) in models.iter().flat_map(|m| [(m, false), (m, true)]) {
         let file = File::parse(bytes).unwrap();
         let program = mim::interp::Program::load(&file).unwrap().fast_paths(fast);
@@ -251,17 +260,24 @@ fn warm_paths_allocate_nothing() {
             })
             .collect();
         let feeds: Vec<_> = inputs.iter().map(|(n, t)| (*n, t.view())).collect();
-        let mut session = program.session().unwrap();
-        session.run(&feeds).unwrap();
-        let mut bytes = 0;
-        let n = allocs(|| {
-            for _ in 0..3 {
-                let out = session.run(&feeds).unwrap();
-                bytes += out.iter().map(|(_, t)| t.data.len()).sum::<usize>();
-            }
-        });
-        assert!(bytes > 0);
-        assert_eq!(n, 0, "running {name} ({fast}) allocated {n} times");
+        for threads in [1, 3] {
+            program.with_threads(threads, |w| {
+                let mut session = w.session().unwrap();
+                session.run(&feeds).unwrap();
+                let mut bytes = 0;
+                let n = allocs(|| {
+                    for _ in 0..3 {
+                        let out = session.run(&feeds).unwrap();
+                        bytes += out.iter().map(|(_, t)| t.data.len()).sum::<usize>();
+                    }
+                });
+                assert!(bytes > 0);
+                assert_eq!(
+                    n, 0,
+                    "running {name} (fast {fast}, {threads} threads) allocated {n} times"
+                );
+            });
+        }
     }
 
     // Tokenizers, with an encoder and buffers that have grown once: words it

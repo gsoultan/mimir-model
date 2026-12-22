@@ -84,9 +84,10 @@ pub(crate) fn is_cell(dt: DType) -> bool {
 
 /// Computes `attention`. Keys that a bool mask or `causal` hides at either
 /// end are not looked at, which with a cache sized for the longest context
-/// is most of them.
+/// is most of them. The data of `out` may be only some of the heads, from
+/// head `first` on.
 pub(crate) fn attention(
-    a: &Attention,
+    (a, first): (&Attention, usize),
     [q, k, v]: [&TensorRef<'_>; 3],
     mask: Option<&TensorRef<'_>>,
     level: Level,
@@ -111,7 +112,7 @@ pub(crate) fn attention(
     };
     let floats = sized(floats, size)?;
     let rows = out.data.chunks_exact_mut(a.queries * a.dv * 4);
-    for (head, out) in rows.enumerate() {
+    for (head, out) in (first..).zip(rows) {
         tick()?;
         let (batch, h) = (head / a.heads, head % a.heads);
         let kv = batch * a.kv_heads + h / (a.heads / a.kv_heads);
@@ -218,8 +219,10 @@ impl Head<'_, '_> {
         let (query, rest) = floats.split_at_mut(a.d);
         let (acc, scores) = rest.split_at_mut(a.dv);
         let rows = self.q.chunks_exact(a.d.max(1) * 4);
-        let rows =
-            rows.chain(std::iter::repeat(&[][..]).take(if a.d == 0 { a.queries } else { 0 }));
+        let rows = rows.chain(std::iter::repeat_n(
+            &[][..],
+            if a.d == 0 { a.queries } else { 0 },
+        ));
         for (i, (q, out)) in rows.zip(out.chunks_exact_mut(a.dv * 4)).enumerate() {
             for (y, x) in query.iter_mut().zip(q.chunks_exact(4)) {
                 *y = f32::get(x);

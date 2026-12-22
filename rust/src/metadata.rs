@@ -341,7 +341,8 @@ impl<'a> MetadataView<'a> {
                 None => bail!(BadMetadata, "key {:?}: bytes outside pool", key()),
             },
             MetaType::Ints | MetaType::Floats => {
-                let Some(s) = sub(self.pool, payload, count * 8).filter(|_| payload % 8 == 0)
+                let Some(s) =
+                    sub(self.pool, payload, count * 8).filter(|_| payload.is_multiple_of(8))
                 else {
                     bail!(
                         BadMetadata,

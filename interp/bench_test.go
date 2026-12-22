@@ -16,6 +16,7 @@ package interp
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -84,6 +85,50 @@ func BenchmarkModels(b *testing.B) {
 			})
 		}
 		f.Close()
+	}
+}
+
+// BenchmarkGenerate runs the language model in the file MIM_MODEL names,
+// which rust/benches/generate.rs writes: a prompt of 32 tokens, and one
+// token after that.
+func BenchmarkGenerate(b *testing.B) {
+	path := os.Getenv("MIM_MODEL")
+	if path == "" {
+		b.Skip("no MIM_MODEL")
+	}
+	f, err := mim.Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	p, err := Load(f)
+	if err != nil {
+		b.Fatal(err)
+	}
+	p.FastPaths = true
+	for _, n := range []int{32, 1} {
+		b.Run(fmt.Sprintf("tokens=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			s, pos := p.NewSession(), 0
+			run := func(n int) {
+				ids, _ := ref.New(mim.I32, []int{1, n})
+				at, _ := ref.New(mim.I64, []int{1, n})
+				for i := range n {
+					ids.SetBits(i, uint64(i*7%1000))
+					at.SetBits(i, uint64(pos%480+i))
+				}
+				pos += n
+				if _, err := s.Run(map[string]*ref.Tensor{"tokens": ids, "positions": at}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			run(32)
+			run(n)
+			b.ResetTimer()
+			for range b.N {
+				run(n)
+			}
+		})
 	}
 }
 

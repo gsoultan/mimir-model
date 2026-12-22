@@ -28,11 +28,19 @@ pub(crate) type Tick<'t> = &'t dyn Fn() -> Result<()>;
 pub(crate) struct Scratch {
     pub(crate) floats: Vec<f32>,
     keys: Vec<(u64, usize)>,
-    acts: fast::Acts,
+    pub(crate) acts: Activations,
+}
+
+/// The activations of a [`Linear`], as its fast paths take them.
+#[derive(Debug, Default)]
+pub(crate) struct Activations {
+    x: Vec<f32>,
+    /// The same rounded to 8 bits, if they are.
+    round: fast::Acts,
 }
 
 /// `v` as `n` elements, grown if need be.
-pub(super) fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<&mut [T]> {
+pub(crate) fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<&mut [T]> {
     if v.len() < n {
         if v.try_reserve_exact(n - v.len()).is_err() {
             bail!(OverBudget, "cannot allocate {n} elements of working memory");
@@ -59,8 +67,9 @@ struct Sum<A, M, D> {
 
 /// `matmul.v1` in the computation dtype. The shapes were checked: a is
 /// [..., M, K], b is [..., K, N], and the batch axes broadcast to those of
-/// `out`.
+/// `out`, whose data may be only some of its rows, from row `first` on.
 pub(crate) fn matmul(
+    first: usize,
     a: &TensorRef<'_>,
     b: &TensorRef<'_>,
     out: &mut TensorMut<'_>,
@@ -72,19 +81,20 @@ pub(crate) fn matmul(
             add: |s: f64, a: T, b: T| s + T::narrow(a.wide() * b.wide()).f64(),
             done: T::from_f64,
         };
-        matmul_as(&sum, a, b, out, tick)
+        matmul_as(&sum, first, a, b, out, tick)
     }, else with_int!(a.dtype, T, U => {
         let sum = Sum {
             zero: 0,
             add: |s: T, a: T, b: T| s.wrapping_add(a.wrapping_mul(b)),
             done: |s| s,
         };
-        matmul_as(&sum, a, b, out, tick)
+        matmul_as(&sum, first, a, b, out, tick)
     }, else bail!(InvalidOp, "matmul: unsupported dtype {}", a.dtype.name())))
 }
 
 fn matmul_as<T: Elem, A: Copy>(
     sum: &Sum<A, impl Fn(A, T, T) -> A, impl Fn(A) -> T>,
+    first: usize,
     a: &TensorRef<'_>,
     b: &TensorRef<'_>,
     out: &mut TensorMut<'_>,
@@ -98,11 +108,21 @@ fn matmul_as<T: Elem, A: Copy>(
     let (sa, sb) = (broadcast_strides(ba)?, broadcast_strides(bb)?);
     let w = Walk::new(batch, [&sa, &sb]);
     let mut rows = out.data.chunks_exact_mut(n * T::SIZE);
+    // Rows still to pass over.
+    let mut skip = first;
     for [oa, ob] in w.runs() {
         for i in 0..w.n {
+            if skip >= m {
+                skip -= m;
+                continue;
+            }
+            if rows.len() == 0 {
+                return Ok(());
+            }
+            let start = std::mem::take(&mut skip);
             let from_a = (oa + i * w.step[0]) * m * k;
             let from_b = (ob + i * w.step[1]) * k * n;
-            for (r, y) in (0..m).zip(&mut rows) {
+            for (r, y) in (start..m).zip(&mut rows) {
                 tick()?;
                 let x = run(a.data, T::SIZE, from_a + r * k, k);
                 for (p, y) in y.chunks_mut(LANES * T::SIZE).enumerate() {
@@ -125,122 +145,194 @@ fn matmul_as<T: Elem, A: Copy>(
     Ok(())
 }
 
-/// The product of `linear.v1` in f32: x is an f32 [..., M, K] and w an
-/// [N, K] of any dtype that decodes to f32. Rows of w are decoded a few at
-/// a time, so a quantized weight is never held decoded.
-pub(crate) fn linear(
-    x: &TensorRef<'_>,
-    w: &TensorRef<'_>,
-    out: &mut TensorMut<'_>,
-    scratch: &mut Scratch,
-    tick: Tick<'_>,
-) -> Result<()> {
-    let (_, n, k) = matrix(w.shape)?;
-    if out.data.is_empty() {
-        return Ok(());
+/// The product of `linear.v1`: x is an f32 [..., M, K] and w an [N, K] of
+/// any dtype that decodes to f32. Rows of w are decoded a few at a time, so
+/// a quantized weight is never held decoded.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Linear {
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    /// Rows of x.
+    pub(crate) rows: usize,
+    /// How far from the exact result it may be.
+    pub(crate) tolerance: Tolerance,
+}
+
+/// How a [`Linear`] may be computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tolerance {
+    /// Only the bits of the canonical body will do.
+    Exact,
+    /// Within the tolerance of `linear.v1`.
+    Close,
+    /// Within that of `dequant_matmul_a8`, whose activations are rounded in
+    /// blocks of this many.
+    Rounded(usize),
+}
+
+/// The rows of w multiplied between two looks at the clock.
+pub(crate) const PIECE: usize = LANES;
+
+impl Linear {
+    pub(crate) fn new(x: &[usize], w: &[usize], tolerance: Tolerance) -> Result<Linear> {
+        let (_, n, k) = matrix(w)?;
+        let rows = x
+            .iter()
+            .rev()
+            .skip(1)
+            .fold(1usize, |a, n| a.wrapping_mul(*n));
+        Ok(Linear {
+            n,
+            k,
+            rows,
+            tolerance: match tolerance {
+                // A sum of nothing.
+                _ if k == 0 => Tolerance::Exact,
+                t => t,
+            },
+        })
     }
-    let lanes = LANES.min(n);
-    let row_bytes = w.data.len() / n;
-    let (row, tile) = match k.checked_mul(lanes + 1) {
-        Some(size) => sized(&mut scratch.floats, size)?.split_at_mut(k),
-        None => bail!(Overflow, "linear: {k} features"),
-    };
-    for first in (0..n).step_by(lanes) {
-        let width = lanes.min(n - first);
+
+    /// Computes all of it.
+    pub(crate) fn run(
+        &self,
+        [x, w]: [&TensorRef<'_>; 2],
+        level: Level,
+        out: &mut TensorMut<'_>,
+        scratch: &mut Scratch,
+        tick: Tick<'_>,
+    ) -> Result<()> {
+        if out.data.is_empty() {
+            return Ok(());
+        }
+        self.prepare([x, w], level, &mut scratch.acts)?;
+        for first in (0..self.n).step_by(PIECE) {
+            let rows = (first, PIECE.min(self.n - first));
+            let y = self.part(
+                rows,
+                [x, w],
+                &scratch.acts,
+                level,
+                &mut scratch.floats,
+                tick,
+            )?;
+            self.put(rows, y, out.data);
+        }
+        Ok(())
+    }
+
+    /// Readies the activations for [`Linear::part`].
+    pub(crate) fn prepare(
+        &self,
+        [x, w]: [&TensorRef<'_>; 2],
+        level: Level,
+        to: &mut Activations,
+    ) -> Result<()> {
+        if self.tolerance == Tolerance::Exact {
+            return Ok(());
+        }
+        let xs = sized(&mut to.x, x.data.len() / 4)?;
+        fast::load(x.data, xs);
+        match self.tolerance {
+            Tolerance::Rounded(block) if fast::has_bytes(w.dtype) => {
+                to.round.set(level, xs, self.k, block, w.dtype)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The products with rows `first..first + count` of w: a row of them
+    /// for each, with an element for each row of x.
+    pub(crate) fn part<'f>(
+        &self,
+        (first, count): (usize, usize),
+        [x, w]: [&TensorRef<'_>; 2],
+        acts: &Activations,
+        level: Level,
+        floats: &'f mut Vec<f32>,
+        tick: Tick<'_>,
+    ) -> Result<&'f [f32]> {
+        let (k, rows) = (self.k, self.rows);
+        let exact = self.tolerance == Tolerance::Exact;
+        let tiles = if exact { 1 + LANES } else { 1 };
+        let size = count.checked_mul(rows);
+        let Some((size, all)) = size.and_then(|n| Some((n, k.checked_mul(tiles)?.checked_add(n)?)))
+        else {
+            bail!(Overflow, "linear: {rows} rows of {k} features");
+        };
+        let (y, rest) = sized(floats, all)?.split_at_mut(size);
+        let (row, tile) = rest.split_at_mut(k);
+        let row_bytes = w.data.len() / self.n.max(1);
+        for (i, y) in y.chunks_mut((PIECE * rows).max(1)).enumerate() {
+            tick()?;
+            let first = first + i * PIECE;
+            if exact {
+                self.exact(first, [x, w], row, tile, y, tick)?;
+                continue;
+            }
+            let p = fast::Product {
+                dtype: w.dtype,
+                k,
+                row_bytes,
+                w: w.data.get(first * row_bytes..).unwrap_or(&[]),
+                x: acts.x.get(..k * rows).unwrap_or(&[]),
+                acts: match self.tolerance {
+                    Tolerance::Rounded(_) if fast::has_bytes(w.dtype) => Some(&acts.round),
+                    _ => None,
+                },
+            };
+            level.run(fast::Multiply { p: &p, row, y });
+        }
+        Ok(y)
+    }
+
+    /// At most `LANES` rows of products as the canonical body forms them.
+    fn exact(
+        &self,
+        first: usize,
+        [x, w]: [&TensorRef<'_>; 2],
+        row: &mut [f32],
+        tile: &mut [f32],
+        y: &mut [f32],
+        tick: Tick<'_>,
+    ) -> Result<()> {
+        let row_bytes = w.data.len() / self.n.max(1);
+        let width = y.len() / self.rows.max(1);
         // The tile holds `width` rows of w, transposed.
         for lane in 0..width {
             let from = run(w.data, row_bytes, first + lane, 1);
             crate::dequantize(w.dtype, from, row)?;
-            for (t, v) in tile.iter_mut().skip(lane).step_by(lanes).zip(row.iter()) {
+            for (t, v) in tile.iter_mut().skip(lane).step_by(LANES).zip(row.iter()) {
                 *t = *v;
             }
         }
-        let xs = x.data.chunks_exact((k * 4).max(1));
-        // With no features there are no rows of x to go by.
-        let empty: &[u8] = &[];
-        let xs = xs.chain(std::iter::repeat(empty).take(if k == 0 { usize::MAX } else { 0 }));
-        for (x, y) in xs.zip(out.data.chunks_exact_mut(n * 4)) {
+        for i in 0..self.rows {
             tick()?;
+            let x = run(x.data, 4, i * self.k, self.k);
             let mut acc = [0f64; LANES];
-            for (x, t) in x.chunks_exact(4).zip(tile.chunks_exact(lanes)) {
+            for (x, t) in x.chunks_exact(4).zip(tile.chunks_exact(LANES)) {
                 let x = f32::get(x);
                 for (s, w) in acc.iter_mut().zip(t) {
                     *s += f64::from(x * *w);
                 }
             }
-            let y = run_mut(y, 4, first, width).chunks_exact_mut(4);
-            for (y, s) in y.zip(acc) {
-                (s as f32).put(y);
+            for (y, s) in y.iter_mut().skip(i).step_by(self.rows).zip(acc) {
+                *y = s as f32;
             }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Rows of weights multiplied between two looks at the clock.
-const PIECE: usize = 32;
-
-/// As [`linear`], within the tolerance of `linear.v1` or, given the length
-/// of activation blocks, of `dequant_matmul_a8`.
-pub(crate) fn linear_fast(
-    x: &TensorRef<'_>,
-    w: &TensorRef<'_>,
-    block: Option<usize>,
-    level: Level,
-    out: &mut TensorMut<'_>,
-    scratch: &mut Scratch,
-    tick: Tick<'_>,
-) -> Result<()> {
-    let (_, n, k) = matrix(w.shape)?;
-    if out.data.is_empty() || k == 0 {
-        out.data.fill(0);
-        return Ok(());
-    }
-    let (elems, row_bytes) = (x.data.len() / 4, w.data.len() / n);
-    let rows = elems / k;
-    let Some(size) = PIECE
-        .checked_mul(rows)
-        .and_then(|n| n.checked_add(k)?.checked_add(elems))
-    else {
-        bail!(Overflow, "linear: {rows} rows");
-    };
-    let (row, rest) = sized(&mut scratch.floats, size)?.split_at_mut(k);
-    let (xs, tile) = rest.split_at_mut(elems);
-    fast::load(x.data, xs);
-    let acts = match block.filter(|_| fast::has_bytes(w.dtype)) {
-        Some(block) => {
-            scratch.acts.set(level, xs, k, block)?;
-            Some(&scratch.acts)
-        }
-        None => None,
-    };
-    for first in (0..n).step_by(PIECE) {
-        tick()?;
-        let width = PIECE.min(n - first);
-        let p = fast::Product {
-            dtype: w.dtype,
-            k,
-            row_bytes,
-            w: w.data.get(first * row_bytes..).unwrap_or(&[]),
-            x: xs,
-            acts,
-        };
-        let Some(tile) = tile.get_mut(..width * rows) else {
-            break;
-        };
-        level.run(fast::Multiply {
-            p: &p,
-            row,
-            y: tile,
-        });
-        for (i, y) in out.data.chunks_exact_mut(n * 4).enumerate() {
-            let y = run_mut(y, 4, first, width).chunks_exact_mut(4);
-            for (y, s) in y.zip(tile.iter().skip(i).step_by(rows)) {
+    /// Puts what [`Linear::part`] gave where it belongs.
+    pub(crate) fn put(&self, (first, count): (usize, usize), from: &[f32], out: &mut [u8]) {
+        let rows = self.rows.max(1);
+        for (i, y) in out.chunks_exact_mut(self.n.max(1) * 4).enumerate() {
+            let y = run_mut(y, 4, first, count).chunks_exact_mut(4);
+            for (y, s) in y.zip(from.iter().skip(i).step_by(rows)) {
                 s.put(y);
             }
         }
     }
-    Ok(())
 }
 
 /// The rows of a table that `ids` names, decoded to the output's dtype;
@@ -282,26 +374,29 @@ pub(crate) struct Conv {
     pub(crate) before: [usize; 2],
 }
 
-/// `conv2d.v1` without its bias, for f32 and f64.
+/// `conv2d.v1` without its bias, for f32 and f64. The data of `out` may be
+/// only some of its planes, from plane `first` on.
 pub(crate) fn conv2d(
     c: &Conv,
+    first: usize,
     x: &TensorRef<'_>,
     w: &TensorRef<'_>,
     out: &mut TensorMut<'_>,
     tick: Tick<'_>,
 ) -> Result<()> {
-    with_float!(x.dtype, T => conv2d_as::<T>(c, x, w, out, tick),
+    with_float!(x.dtype, T => conv2d_as::<T>(c, first, x, w, out, tick),
         else bail!(InvalidOp, "conv2d: unsupported dtype {}", x.dtype.name()))
 }
 
 fn conv2d_as<T: Float>(
     c: &Conv,
+    first: usize,
     x: &TensorRef<'_>,
     w: &TensorRef<'_>,
     out: &mut TensorMut<'_>,
     tick: Tick<'_>,
 ) -> Result<()> {
-    let (&[_, channels, h, wd], &[_, per, kh, kw], &[_, filters, _, wo]) =
+    let (&[_, channels, h, wd], &[_, per, kh, kw], &[_, filters, ho, wo]) =
         (x.shape, w.shape, out.shape)
     else {
         bail!(InvalidOp, "conv2d: operands are not of rank 4");
@@ -315,9 +410,9 @@ fn conv2d_as<T: Float>(
     }
     let zero = T::from_f64(0.0);
     let per_group = filters / c.groups.max(1);
-    let plane = out.data.len() / (x.shape.first().copied().unwrap_or(1) * filters);
     let get = |b: &[u8], at: usize| T::get(run(b, T::SIZE, at, 1));
-    for (nf, y) in out.data.chunks_exact_mut(plane).enumerate() {
+    let planes = out.data.chunks_exact_mut(ho * wo * T::SIZE);
+    for (nf, y) in (first..).zip(planes) {
         let (n, f) = (nf / filters, nf % filters);
         let from = (n * channels + f / per_group.max(1) * per) * h * wd;
         for (row, y) in y.chunks_exact_mut(wo * T::SIZE).enumerate() {

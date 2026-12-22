@@ -56,6 +56,7 @@
 //! [kernels](crate::kernels), bit for bit, and the same on every platform.
 
 mod plan;
+mod share;
 mod stdlib;
 
 use crate::error::{bail, Result};
@@ -65,6 +66,7 @@ use crate::simd::Level;
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::{DType, File};
 use plan::{Place, Plan, Step, Work, T};
+pub use share::Workers;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -240,6 +242,7 @@ impl<'a> Program<'a> {
         }
         Ok(Session {
             prog: self,
+            workers: None,
             vars,
             sym: Vec::new(),
             order: Vec::new(),
@@ -343,6 +346,8 @@ impl Until<'_> {
 #[derive(Debug)]
 pub struct Session<'p, 'a> {
     prog: &'p Program<'a>,
+    /// Threads to share the work with.
+    workers: Option<&'p Workers<'p, 'a>>,
     /// The variables' values.
     vars: Vec<Vec<u8>>,
     /// The size bound to each symbolic dimension by the current run.
@@ -443,6 +448,7 @@ impl<'p, 'a> Session<'p, 'a> {
         let mut run = Run {
             prog: self.prog,
             plan: &plan,
+            workers: self.workers,
             inputs,
             order: &self.order,
             vars: &mut self.vars,
@@ -593,10 +599,11 @@ fn bind_value(
 /// One run in progress.
 struct Run<'r, 'a> {
     prog: &'r Program<'a>,
-    plan: &'r Plan,
+    plan: &'r Arc<Plan>,
+    workers: Option<&'r Workers<'r, 'a>>,
     inputs: &'r [(&'r str, TensorRef<'r>)],
     order: &'r [usize],
-    vars: &'r mut [Vec<u8>],
+    vars: &'r mut Vec<Vec<u8>>,
     /// How many variables have been changed in place.
     renewed: usize,
     bufs: &'r mut Vec<Vec<u8>>,
@@ -628,13 +635,9 @@ impl Run<'_, '_> {
     /// A tensor's current bytes. A place that does not exist, which a plan
     /// never names, gives none, and the kernels reject that.
     fn tensor<'s>(&'s self, t: &'s T) -> TensorRef<'s> {
-        let bytes = |s: &plan::Storage| match s.place {
-            Place::Buf(b) => self.bufs.get(b)?.get(..s.bytes),
+        let bytes = |s: &'s plan::Storage| match s.place {
             Place::Input(i) => Some(self.inputs.get(*self.order.get(i)?)?.1.data),
-            Place::Fixed(i) => self.prog.fixed.get(i).map(|f| f.data),
-            Place::Var(i) => self.vars.get(i).map(|v| v.as_slice()),
-            Place::Const(at) => self.plan.consts.get(at..at + s.bytes),
-            Place::Unplaced => None,
+            _ => s.data(self.prog, self.plan, self.bufs, self.vars),
         };
         TensorRef {
             dtype: t.dtype,
@@ -746,6 +749,12 @@ impl Run<'_, '_> {
     /// Runs a step that computes. Its output's buffer is taken out of the
     /// list meanwhile, so that it can be written while others are read.
     fn compute(&mut self, s: &Step) -> Result<()> {
+        if let Some(w) = self.workers {
+            let cut = share::Cut::new(s, w.threads());
+            if let Some(done) = cut.and_then(|c| w.share(&c, self)) {
+                return done;
+            }
+        }
         let (Some(t), second) = (s.outputs.first(), s.outputs.get(1)) else {
             return Ok(());
         };
@@ -809,14 +818,19 @@ impl Run<'_, '_> {
                 out.data.copy_from_slice(x.data);
                 Ok(())
             }
-            Work::Matmul => composite::matmul(x, y, out, tick),
-            Work::Linear => composite::linear(x, y, out, scratch, tick),
-            Work::LinearFast(block) => {
-                composite::linear_fast(x, y, *block, level, out, scratch, tick)
-            }
+            Work::Matmul => composite::matmul(0, x, y, out, tick),
+            Work::Linear(l) => l.run([x, y], level, out, scratch, tick),
             Work::Attention(a) => {
                 let mask = inputs.get(3).filter(|_| s.inputs.len() == 4);
-                transformer::attention(a, [x, y, z], mask, level, out, &mut scratch.floats, tick)
+                transformer::attention(
+                    (a, 0),
+                    [x, y, z],
+                    mask,
+                    level,
+                    out,
+                    &mut scratch.floats,
+                    tick,
+                )
             }
             Work::Gated(gate) => {
                 transformer::gated(*gate, x.data, y.data, level, out.data);
@@ -832,7 +846,7 @@ impl Run<'_, '_> {
                 Ok(())
             }
             Work::DecodeRows => composite::decode_rows(x, y, out),
-            Work::Conv(c) => composite::conv2d(c, x, y, out, tick),
+            Work::Conv(c) => composite::conv2d(c, 0, x, y, out, tick),
             Work::Cumsum {
                 axis,
                 exclusive,

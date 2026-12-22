@@ -5,7 +5,7 @@
 use super::Program;
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Ints, Op, Opcode, Value};
-use crate::kernels::composite::Conv;
+use crate::kernels::composite::{Conv, Linear};
 use crate::kernels::{broadcast, eval, transformer};
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::DType;
@@ -82,6 +82,26 @@ pub(super) struct Storage {
     /// Has a buffer of exactly its size that nothing else uses, so that it
     /// can be exchanged with another.
     dedicated: bool,
+}
+
+impl Storage {
+    /// The bytes, unless it is an input: a run's buffers and variables are
+    /// given.
+    pub(super) fn data<'d>(
+        &self,
+        prog: &'d Program<'_>,
+        plan: &'d Plan,
+        bufs: &'d [Vec<u8>],
+        vars: &'d [Vec<u8>],
+    ) -> Option<&'d [u8]> {
+        match self.place {
+            Place::Buf(b) => bufs.get(b)?.get(..self.bytes),
+            Place::Fixed(i) => prog.fixed.get(i).map(|f| f.data),
+            Place::Var(i) => vars.get(i).map(|v| v.as_slice()),
+            Place::Const(at) => plan.consts.get(at..at + self.bytes),
+            Place::Input(_) | Place::Unplaced => None,
+        }
+    }
 }
 
 /// A buffer a session needs for a plan.
@@ -169,10 +189,7 @@ pub(super) enum Work {
     /// Copies the input's bytes.
     Copy,
     Matmul,
-    Linear,
-    /// The same within the composite's tolerance; with the length of
-    /// activation blocks, they may be rounded to 8 bits.
-    LinearFast(Option<usize>),
+    Linear(Linear),
     /// Fast paths of whole composites.
     Attention(transformer::Attention),
     Gated(transformer::Gate),
