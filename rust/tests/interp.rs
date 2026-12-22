@@ -254,6 +254,107 @@ fn variables_carry_over_and_a_failed_run_changes_none() {
     }
 }
 
+/// Two caches written at given rows, before a loop that may fail; with
+/// `late`, their old values are read after that.
+fn caches(late: bool) -> Build {
+    let mut b = loops();
+    let ops = b.g.subgraphs[0].ops.len();
+    let pos = b.input(0, "pos", I, &[3]);
+    let row = b.input(0, "rows", F, &[2, 3]);
+    for name in ["c0", "c1"] {
+        let start: Vec<f32> = (0..2000).map(|i| i as f32).collect();
+        let c = b.stored(name, ValueKind::Variable, f32t(&[2, 1000], &start));
+        let shape: (DType, &[i64]) = (F, &[2, 1000]);
+        let new = b.op(0, Opcode::SCATTER, &[c, pos, row], shape, {
+            vec![int("axis", 1)]
+        });
+        b.g.updates.push(Update {
+            variable: c,
+            value: new,
+        });
+        for (v, read) in [(new, true), (c, late)] {
+            if read {
+                let sum = vec![string("mode", "add"), ints("axes", &[0, 1])];
+                let sum = b.op(0, Opcode::REDUCE, &[v], (F, &[1, 1]), sum);
+                b.output(0, &format!("sum{v}"), sum);
+            }
+        }
+    }
+    b.g.subgraphs[0].ops.rotate_left(ops);
+    b
+}
+
+#[test]
+fn caches_change_in_place_and_back_when_a_run_fails() {
+    for late in [false, true] {
+        let bytes = caches(late).bytes();
+        let file = File::parse(&bytes).unwrap();
+        // Room for the caches, and none for copies of them.
+        let bytes = if late { 1 << 20 } else { 16_000 };
+        let load = || Program::load(&file).unwrap().max_iterations(5);
+        let program = load().max_bytes(bytes);
+        let mut s = program.session().unwrap();
+        let mut want: Vec<f32> = (0..2000).map(|i| i as f32).collect();
+        let no = boolt(false);
+        // Rows repeat, and some are outside.
+        for (run, pos) in [[1, 2, 3], [7, 7, 7], [999, 1000, -1], [2, 999, 2]]
+            .iter()
+            .enumerate()
+        {
+            let pos = i64t(&[3], pos);
+            for n in [6, 5] {
+                let v: Vec<f32> = (0..6).map(|i| (run * 100 + i) as f32).collect();
+                let (row, n) = (f32t(&[2, 3], &v), i64t(&[], &[n]));
+                let feeds = [
+                    ("n", n.view()),
+                    ("negate", no.view()),
+                    ("pos", pos.view()),
+                    ("rows", row.view()),
+                ];
+                let old: f32 = want.iter().sum();
+                match s.run(&feeds) {
+                    Err(e) => assert_eq!(e.code(), Code::OverBudget),
+                    Ok(out) => {
+                        for (i, p) in i64s(pos.view()).iter().enumerate() {
+                            if (0..1000).contains(p) {
+                                want[*p as usize] = v[i];
+                                want[1000 + *p as usize] = v[3 + i];
+                            }
+                        }
+                        let new = want.iter().sum();
+                        let sums = if late { vec![new, old] } else { vec![new] };
+                        let got: Vec<f32> = (1..out.len())
+                            .map(|i| f32s(out.at(i).unwrap())[0])
+                            .collect();
+                        assert_eq!(got, sums.repeat(2));
+                    }
+                }
+                for c in ["c0", "c1"] {
+                    assert_eq!(f32s(s.variable(c).unwrap()), want, "run {run}");
+                }
+            }
+        }
+        if late {
+            let program = load().max_bytes(16_000);
+            let e = program.session().and_then(|mut s| {
+                let (n, pos, row) = (
+                    i64t(&[], &[1]),
+                    i64t(&[3], &[0; 3]),
+                    f32t(&[2, 3], &[0.0; 6]),
+                );
+                let feeds = [
+                    ("n", n.view()),
+                    ("negate", no.view()),
+                    ("pos", pos.view()),
+                    ("rows", row.view()),
+                ];
+                s.run(&feeds).map(|_| ())
+            });
+            assert_eq!(e.unwrap_err().code(), Code::OverBudget);
+        }
+    }
+}
+
 /// Two variables that take each other's value, and one that takes an input.
 #[test]
 fn updates_read_the_values_from_before_the_run() {
@@ -944,7 +1045,11 @@ fn damaged_graphs_do_no_harm() {
             }
             w.add_section(SectionKind::GRAPH, true, &section).unwrap();
             let damaged = w.to_vec().unwrap();
-            let e = match run_any(&damaged) {
+            // Fast paths take any graph that the canonical bodies do.
+            let done = run_any(&damaged, false);
+            let fast = run_any(&damaged, true);
+            assert_eq!(fast.is_ok(), done.is_ok(), "{done:?} but {fast:?}");
+            let e = match done {
                 Ok(()) => {
                     ran += 1;
                     continue;
@@ -958,11 +1063,12 @@ fn damaged_graphs_do_no_harm() {
     assert!(failed.len() > 2, "{failed:?}");
 }
 
-fn run_any(bytes: &[u8]) -> mim::Result<()> {
+fn run_any(bytes: &[u8], fast: bool) -> mim::Result<()> {
     let file = File::parse(bytes)?;
     let program = Program::load(&file)?
         .max_bytes(64 << 20)
-        .max_iterations(100);
+        .max_iterations(100)
+        .fast_paths(fast);
     let mut s = program.session()?;
     let g = program.graph();
     let mut feeds = vec![];

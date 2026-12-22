@@ -12,6 +12,7 @@
 mod common;
 
 use mim::graph::{Attr, Ints};
+use mim::import::{build_llama, parse_gguf, LlamaOptions};
 use mim::{
     AttrValue, DType, File, GraphScratch, Opcode, Scratch, TrainingScratch, ValueRef, Writer,
 };
@@ -206,17 +207,34 @@ fn warm_paths_allocate_nothing() {
 
     // Whole models: once a session has run at a size, running it again at
     // that size allocates nothing, whatever ops the graph has.
-    for name in [
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/");
+    let mut models: Vec<(String, Vec<u8>)> = [
         "tiny-cnn",
         "tiny-gpt",
         "tiny-llama",
         "tiny-llama-kv",
         "audio",
-    ] {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/pytorch/");
-        let bytes = mim::read(format!("{root}{name}.mim")).unwrap();
-        let file = File::parse(&bytes).unwrap();
-        let program = mim::interp::Program::load(&file).unwrap();
+    ]
+    .iter()
+    .map(|n| {
+        let bytes = mim::read(format!("{root}pytorch/{n}.mim")).unwrap();
+        (n.to_string(), bytes)
+    })
+    .collect();
+    // Quantized, with 8-bit activations and a cache in f16.
+    let gguf = std::fs::read(format!("{root}llama/tiny-q4km.gguf")).unwrap();
+    let mut s = parse_gguf(&gguf).unwrap();
+    let o = LlamaOptions {
+        context: 64,
+        a8: true,
+        f16_cache: true,
+        ..Default::default()
+    };
+    build_llama(&mut s, &o).unwrap();
+    models.push(("tiny-q4km".into(), s.to_vec(true).unwrap()));
+    for ((name, bytes), fast) in models.iter().flat_map(|m| [(m, false), (m, true)]) {
+        let file = File::parse(bytes).unwrap();
+        let program = mim::interp::Program::load(&file).unwrap().fast_paths(fast);
         let g = program.graph();
         let main = g.main().unwrap();
         let inputs: Vec<(&str, mim::Tensor)> = main
@@ -243,7 +261,7 @@ fn warm_paths_allocate_nothing() {
             }
         });
         assert!(bytes > 0);
-        assert_eq!(n, 0, "running {name} allocated {n} times");
+        assert_eq!(n, 0, "running {name} ({fast}) allocated {n} times");
     }
 
     // Tokenizers, with an encoder and buffers that have grown once: words it

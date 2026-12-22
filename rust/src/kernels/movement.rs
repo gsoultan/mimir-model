@@ -94,7 +94,7 @@ fn transpose<T: Elem>(
     }
 }
 
-fn elem_size(dt: DType) -> usize {
+pub(super) fn elem_size(dt: DType) -> usize {
     dt.block_bytes() as usize
 }
 
@@ -170,15 +170,14 @@ struct Slices {
 }
 
 impl Slices {
-    fn new(data: &TensorRef<'_>, axis: usize) -> Slices {
-        let inner: usize = data
-            .shape
+    fn new(dtype: DType, shape: &[usize], axis: usize) -> Slices {
+        let inner: usize = shape
             .iter()
             .skip(axis + 1)
             .fold(1, |a, &n| a.wrapping_mul(n));
         Slices {
-            count: data.shape.get(axis).copied().unwrap_or(0),
-            bytes: inner.wrapping_mul(elem_size(data.dtype)),
+            count: shape.get(axis).copied().unwrap_or(0),
+            bytes: inner.wrapping_mul(elem_size(dtype)),
         }
     }
 }
@@ -199,7 +198,7 @@ pub(super) fn indices<'a>(t: &TensorRef<'a>) -> impl Iterator<Item = Option<usiz
 /// Selects slices; those of an out-of-range index are zero, their value
 /// being unspecified.
 pub(super) fn gather(data: &TensorRef<'_>, ind: &TensorRef<'_>, axis: usize, out: &mut [u8]) {
-    let s = Slices::new(data, axis);
+    let s = Slices::new(data.dtype, data.shape, axis);
     if out.is_empty() {
         return;
     }
@@ -224,13 +223,14 @@ pub(super) fn gather(data: &TensorRef<'_>, ind: &TensorRef<'_>, axis: usize, out
 /// Replaces slices of `out`, which holds the data already. The last of
 /// several updates to one slice wins; one out of range is skipped.
 pub(super) fn scatter(
-    data: &TensorRef<'_>,
+    dtype: DType,
+    shape: &[usize],
     ind: &TensorRef<'_>,
     upd: &[u8],
     axis: usize,
     out: &mut [u8],
 ) {
-    let s = Slices::new(data, axis);
+    let s = Slices::new(dtype, shape, axis);
     if upd.is_empty() || out.is_empty() {
         return;
     }
