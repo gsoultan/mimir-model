@@ -11,7 +11,7 @@
 
 mod common;
 
-use mim::{AttrValue, DType, File, GraphScratch, Scratch, ValueRef};
+use mim::{AttrValue, DType, File, GraphScratch, Scratch, TrainingScratch, ValueRef, Writer};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -109,6 +109,43 @@ fn warm_paths_allocate_nothing() {
     });
     assert!(seen > 0);
     assert_eq!(n, 0, "graph paths allocated {n} times");
+
+    // The training section, checked against the tensor table and walked.
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../testdata/compat/0.2-0.1/training.mim"
+    );
+    let training = mim::read(path).unwrap();
+    let f = File::parse(&training).unwrap();
+    let mut ts = TrainingScratch::new();
+    f.training_with(&mut ts).unwrap();
+    let mut seen = 0;
+    let n = allocs(|| {
+        let t = f.training_with(&mut ts).unwrap().unwrap();
+        for p in t.params() {
+            seen += p.states().map(|s| s.tensor.len()).sum::<usize>();
+        }
+        assert!(t.hyper("lr", 0).is_some() && t.counter("step").is_some());
+    });
+    assert!(seen > 0);
+    assert_eq!(n, 0, "training paths allocated {n} times");
+
+    // A LoRA adapter, checked and walked.
+    let md = mim::lora_metadata(8.0, None).encode().unwrap();
+    let mut w = Writer::new();
+    w.add_tensor("w.lora_a", DType::F32, &[1, 2], &[0; 8])
+        .unwrap();
+    w.add_tensor("w.lora_b", DType::F32, &[3, 1], &[0; 12])
+        .unwrap();
+    w.add_section(mim::SectionKind::METADATA, false, &md)
+        .unwrap();
+    let adapter = w.to_vec().unwrap();
+    let f = File::parse(&adapter).unwrap();
+    let n = allocs(|| {
+        let a = f.lora().unwrap();
+        assert_eq!(a.layers().map(|l| l.output).sum::<usize>(), 3);
+    });
+    assert_eq!(n, 0, "adapter paths allocated {n} times");
 
     // Dequantizing on one thread.
     let src = vec![0u8; 8192];
