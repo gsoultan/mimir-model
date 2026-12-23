@@ -50,6 +50,9 @@ const (
 	// ggmlMaxName is the longest tensor name llama.cpp accepts (GGML_MAX_NAME
 	// less its terminating zero).
 	ggmlMaxName = 63
+	// graphPrefix starts the names of the metadata and constants the
+	// importer adds for its graph alone.
+	graphPrefix = "mim."
 )
 
 // GGUF writes the tensors and metadata of f as a GGUF v3 file and returns
@@ -60,7 +63,9 @@ const (
 // for them: integers that fit 32 bits as int32 or uint32, floats as
 // float32, integer arrays as int32 arrays when every element fits. Keys
 // the importer added (import.*) and general.alignment are left out. The
-// graph, if any, is not written: GGUF has no place for it. A tensor whose
+// graph, if any, is not written: GGUF has no place for it, and neither are
+// the keys and constants that serve only the graph (mim.*), as llama.cpp
+// refuses a file with a tensor it doesn't know. A tensor whose
 // dtype has no ggml type (u8, bool, f8, affine4_g64, ...) is an error.
 func GGUF(w io.Writer, f *mim.File) (int64, error) {
 	md, err := f.Metadata()
@@ -69,7 +74,7 @@ func GGUF(w io.Writer, f *mim.File) (int64, error) {
 	}
 	keys := make([]string, 0, len(md))
 	for k := range md {
-		if strings.HasPrefix(k, "import.") || k == "general.alignment" {
+		if strings.HasPrefix(k, "import.") || strings.HasPrefix(k, graphPrefix) || k == "general.alignment" {
 			continue
 		}
 		keys = append(keys, k)
@@ -84,7 +89,13 @@ func GGUF(w io.Writer, f *mim.File) (int64, error) {
 	}
 	hdr.WriteString("GGUF")
 	put(uint32(3))
-	put(uint64(f.NumTensors()))
+	tensors := make([]int, 0, f.NumTensors())
+	for i := range f.NumTensors() {
+		if !strings.HasPrefix(f.TensorAt(i).Name, graphPrefix) {
+			tensors = append(tensors, i)
+		}
+	}
+	put(uint64(len(tensors)))
 	put(uint64(len(keys)))
 	for _, k := range keys {
 		str(k)
@@ -92,10 +103,10 @@ func GGUF(w io.Writer, f *mim.File) (int64, error) {
 			return 0, fmt.Errorf("gguf: metadata %q: %w", k, err)
 		}
 	}
-	offsets := make([]uint64, f.NumTensors())
+	offsets := make([]uint64, len(tensors))
 	var off uint64
-	for i := range offsets {
-		t := f.TensorAt(i)
+	for i, ti := range tensors {
+		t := f.TensorAt(ti)
 		gt, ok := ggmlTypes[t.DType]
 		if !ok {
 			return 0, fmt.Errorf("gguf: tensor %q has dtype %s, which GGUF has no type for", t.Name, t.DType)
@@ -126,7 +137,7 @@ func GGUF(w io.Writer, f *mim.File) (int64, error) {
 		if err := cw.zeros(start + int64(o) - cw.n); err != nil {
 			return cw.n, err
 		}
-		if _, err := cw.Write(f.TensorData(f.TensorAt(i))); err != nil {
+		if _, err := cw.Write(f.TensorData(f.TensorAt(tensors[i]))); err != nil {
 			return cw.n, err
 		}
 	}

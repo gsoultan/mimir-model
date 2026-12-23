@@ -103,6 +103,51 @@ func TestGGUFRoundTrip(t *testing.T) {
 	}
 }
 
+// TestGGUFLeavesTheGraphOut exports files that carry a graph, as the ones
+// mimir-server stores do. The graph's own constants once came along, and
+// llama.cpp refuses a file with a tensor it doesn't know.
+func TestGGUFLeavesTheGraphOut(t *testing.T) {
+	for _, family := range []string{"llama", "qwen2"} {
+		for _, slots := range []int{0, 2} {
+			paths, _ := filepath.Glob("../testdata/" + family + "/*.gguf")
+			if len(paths) == 0 {
+				t.Fatalf("no %s fixture", family)
+			}
+			b, err := os.ReadFile(paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := importer.ParseGGUF(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src, err := importer.ParseGGUF(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := importer.BuildLlama(src, importer.LlamaOptions{Context: 32, Slots: slots}); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if _, err := GGUF(&out, toMim(t, src)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := importer.ParseGGUF(out.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Tensors) != len(want.Tensors) {
+				t.Errorf("%s, %d slots: %d tensors, want %d", family, slots, len(got.Tensors), len(want.Tensors))
+			}
+			for k := range got.Metadata {
+				if strings.HasPrefix(k, "mim.") {
+					t.Errorf("%s, %d slots: exported %q", family, slots, k)
+				}
+			}
+		}
+	}
+}
+
 func TestGGUFRejects(t *testing.T) {
 	w := mim.NewWriter()
 	if err := w.AddTensor("mask", mim.Bool, []uint64{4}, make([]byte, 4)); err != nil {
