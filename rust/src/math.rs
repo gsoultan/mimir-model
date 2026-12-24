@@ -123,7 +123,7 @@ pub(crate) fn exp2(x: f64) -> f64 {
 }
 
 /// The natural logarithm of x.
-fn log(x: f64) -> f64 {
+pub(crate) fn log(x: f64) -> f64 {
     const L1: f64 = 6.666666666666735130e-01;
     const L2: f64 = 3.999999999940941908e-01;
     const L3: f64 = 2.857142874366239149e-01;

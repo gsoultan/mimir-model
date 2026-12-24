@@ -204,6 +204,48 @@ fn warm_paths_allocate_nothing() {
     });
     assert_eq!(n, 0, "kernels allocated {n} times");
 
+    // Whole models: once a session has run at a size, running it again at
+    // that size allocates nothing, whatever ops the graph has.
+    for name in [
+        "tiny-cnn",
+        "tiny-gpt",
+        "tiny-llama",
+        "tiny-llama-kv",
+        "audio",
+    ] {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/pytorch/");
+        let bytes = mim::read(format!("{root}{name}.mim")).unwrap();
+        let file = File::parse(&bytes).unwrap();
+        let program = mim::interp::Program::load(&file).unwrap();
+        let g = program.graph();
+        let main = g.main().unwrap();
+        let inputs: Vec<(&str, mim::Tensor)> = main
+            .inputs()
+            .iter()
+            .map(|id| {
+                let v = g.value(id as usize).unwrap();
+                let shape: Vec<usize> = v
+                    .shape
+                    .dims()
+                    .map(|d| if d.is_symbolic() { 4 } else { d.0 as usize })
+                    .collect();
+                (v.name, mim::Tensor::zeros(v.dtype, &shape).unwrap())
+            })
+            .collect();
+        let feeds: Vec<_> = inputs.iter().map(|(n, t)| (*n, t.view())).collect();
+        let mut session = program.session().unwrap();
+        session.run(&feeds).unwrap();
+        let mut bytes = 0;
+        let n = allocs(|| {
+            for _ in 0..3 {
+                let out = session.run(&feeds).unwrap();
+                bytes += out.iter().map(|(_, t)| t.data.len()).sum::<usize>();
+            }
+        });
+        assert!(bytes > 0);
+        assert_eq!(n, 0, "running {name} allocated {n} times");
+    }
+
     // A failed parse allocates only its error message.
     let mut bad = sample.clone();
     bad[0] = b'X';

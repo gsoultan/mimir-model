@@ -77,6 +77,10 @@ pub enum Code {
     /// An operation breaks a type, shape or attribute rule of
     /// spec/primitives.md. Not a file error: the caller asked for it.
     InvalidOp,
+    /// A session or run would take more memory than it is allowed.
+    OverBudget,
+    /// The caller stopped a run, or its deadline passed.
+    Stopped,
     /// An I/O error outside the format (reading or writing a file).
     Io,
 }
@@ -119,6 +123,8 @@ impl Code {
             Code::BadSignature => "bad-signature",
             Code::UntrustedSignature => "untrusted-signature",
             Code::InvalidOp => "invalid-op",
+            Code::OverBudget => "over-budget",
+            Code::Stopped => "stopped",
             Code::Io => "io",
         }
     }
@@ -150,6 +156,14 @@ impl Error {
     /// The error's code.
     pub fn code(&self) -> Code {
         self.code
+    }
+
+    /// The same error, saying where it happened.
+    pub(crate) fn context(self, at: fmt::Arguments<'_>) -> Error {
+        Error {
+            code: self.code,
+            detail: format!("{at}: {}", self.detail),
+        }
     }
 
     /// The human-readable detail, possibly empty.

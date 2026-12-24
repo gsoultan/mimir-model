@@ -10,10 +10,12 @@
 
 mod common;
 
+use common::graphs::Build;
 use common::Json;
-use mim::graph::{Attr, AttrValue, Ints, Opcode};
+use mim::graph::{Attr, AttrBuf, AttrValue, AttrValueBuf, Ints, Opcode};
+use mim::interp::Program;
 use mim::kernels::{eval, num_inputs};
-use mim::{DType, Tensor, TensorMut, TensorRef};
+use mim::{DType, File, Tensor, TensorMut, TensorRef, ValueKind};
 use std::path::PathBuf;
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -131,6 +133,62 @@ fn verify(check: &Json, want: &Tensor, got: &Tensor, skip: &[u64]) -> Option<Str
     None
 }
 
+fn buf(a: &Attr<'_>) -> AttrBuf {
+    let value = match a.value {
+        AttrValue::Int(v) => AttrValueBuf::Int(v),
+        AttrValue::Ints(v) => AttrValueBuf::Ints(v.iter().collect()),
+        AttrValue::Float(v) => AttrValueBuf::Float(v),
+        AttrValue::String(v) => AttrValueBuf::String(v.into()),
+        AttrValue::DType(v) => AttrValueBuf::DType(v),
+        _ => panic!("{a:?}"),
+    };
+    let key = a.key.into();
+    AttrBuf { key, value }
+}
+
+/// Runs the operation as a graph, on inputs and then on constants, which
+/// are worked out in advance. It must give the kernel's bits.
+fn through_graphs(
+    op: Opcode,
+    attrs: &[AttrBuf],
+    inputs: &[Tensor],
+    want: &Tensor,
+) -> Option<String> {
+    for constant in [false, true] {
+        let mut b = Build::new();
+        let dims = |t: &Tensor| t.shape.iter().map(|&d| d as i64).collect::<Vec<_>>();
+        let names: Vec<String> = (0..inputs.len()).map(|i| format!("in{i}")).collect();
+        let ids: Vec<u32> = inputs
+            .iter()
+            .zip(&names)
+            .map(|(t, name)| match constant {
+                true => b.stored(name, ValueKind::Const, t.clone()),
+                false => b.input(0, name, t.dtype, &dims(t)),
+            })
+            .collect();
+        let y = b.op(0, op, &ids, (want.dtype, &dims(want)), attrs.to_vec());
+        b.output(0, "y", y);
+        let bytes = b.bytes();
+        let feeds: Vec<_> = names
+            .iter()
+            .zip(inputs)
+            .map(|(n, t)| (n.as_str(), t.view()))
+            .collect();
+        let run = || -> mim::Result<bool> {
+            let program = Program::load(&File::parse(&bytes)?)?;
+            let mut s = program.session()?;
+            let out = s.run(if constant { &[] } else { &feeds })?;
+            Ok(out.at(0).unwrap().data == want.data)
+        };
+        match run() {
+            Ok(true) => (),
+            Ok(false) => return Some(format!("a graph gives other bits (const {constant})")),
+            Err(e) => return Some(format!("as a graph (const {constant}): {e}")),
+        }
+    }
+    None
+}
+
 #[test]
 fn every_primitive_passes_the_corpus() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testdata/conformance/primitives");
@@ -183,10 +241,12 @@ fn every_primitive_passes_the_corpus() {
                 Json::Arr(a) => a.iter().map(Json::u64).collect(),
                 _ => vec![],
             };
+            let copy: Vec<AttrBuf> = attrs.iter().map(buf).collect();
             let err = match eval(op, attrs, &views, &mut got.view_mut()) {
                 Ok(()) => verify(c.get("check"), &want, &got, &skip),
                 Err(e) => Some(e.to_string()),
             };
+            let err = err.or_else(|| through_graphs(op, &copy, &inputs, &got));
             if let Some(e) = err {
                 failures.push(format!("{op} {}: {e}", c.get("name").str()));
             }

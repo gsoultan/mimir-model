@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "kernels"
 harness = false
+
+[[bench]]
+name = "interp"
+harness = false

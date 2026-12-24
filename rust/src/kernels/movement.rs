@@ -184,7 +184,7 @@ impl Slices {
 }
 
 /// The indices of an i32 or i64 tensor; `None` for a negative one.
-fn indices<'a>(t: &TensorRef<'a>) -> impl Iterator<Item = Option<usize>> + 'a {
+pub(super) fn indices<'a>(t: &TensorRef<'a>) -> impl Iterator<Item = Option<usize>> + 'a {
     let size = elem_size(t.dtype);
     t.data.chunks_exact(size).map(move |b| {
         let v = if size == 4 {

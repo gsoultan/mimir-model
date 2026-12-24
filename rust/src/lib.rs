@@ -38,6 +38,7 @@ mod file;
 mod float;
 mod format;
 pub mod graph;
+pub mod interp;
 pub mod kernels;
 mod math;
 pub mod metadata;
