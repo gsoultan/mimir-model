@@ -45,6 +45,26 @@ fn valid(b: &[u8]) -> String {
     s
 }
 
+/// As digestBlocks in Go.
+const BLOCKS: [(u32, u32); 16] = [
+    (0x80, 0x378),
+    (0x3a3, 0x530),
+    (0x600, 0x70e),
+    (0x898, 0x984),
+    (0x1000, 0x10c6),
+    (0x2000, 0x2065),
+    (0x2100, 0x218c),
+    (0x2460, 0x2b74),
+    (0x3041, 0x3097),
+    (0x3220, 0xa48d),
+    (0xac00, 0xd7a4),
+    (0xe000, 0xfa6e),
+    (0xff01, 0xffbf),
+    (0x10137, 0x1018f),
+    (0x1d7ce, 0x1da8c),
+    (0x1f300, 0x1f6d8),
+];
+
 /// As digestText in Go.
 fn text(r: &mut Rand, tok: &Tokenizer<'_>, n: usize) -> String {
     let spaces = [
@@ -57,8 +77,10 @@ fn text(r: &mut Rand, tok: &Tokenizer<'_>, n: usize) -> String {
             2 | 3 => s.push(b"abcd12's. A"[r.next(11)].into()),
             4 => s.push((b' ' + r.next(95) as u8).into()),
             5 => s += spaces[r.next(spaces.len())],
-            6 => s.push(char::from_u32(0x80 + r.next(0x3000) as u32).unwrap()),
-            _ => s.push(char::from_u32(0xE000 + r.next(0x20000) as u32).unwrap()),
+            _ => {
+                let (from, to) = BLOCKS[r.next(BLOCKS.len())];
+                s.push(char::from_u32(from + r.next((to - from) as usize) as u32).unwrap());
+            }
         }
     }
     s

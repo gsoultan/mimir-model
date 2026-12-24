@@ -115,6 +115,28 @@ func digestVocabs(t *testing.T) map[string]mim.Metadata {
 	return all
 }
 
+// digestBlocks are ranges, without their ends, in which Unicode 15 has every
+// character assigned. Later versions, which newer Go releases come with,
+// class these the same, but give classes to what was unassigned.
+var digestBlocks = [...][2]rune{
+	{0x80, 0x378},
+	{0x3a3, 0x530},
+	{0x600, 0x70e},
+	{0x898, 0x984},
+	{0x1000, 0x10c6},
+	{0x2000, 0x2065},
+	{0x2100, 0x218c},
+	{0x2460, 0x2b74},
+	{0x3041, 0x3097},
+	{0x3220, 0xa48d},
+	{0xac00, 0xd7a4},
+	{0xe000, 0xfa6e},
+	{0xff01, 0xffbf},
+	{0x10137, 0x1018f},
+	{0x1d7ce, 0x1da8c},
+	{0x1f300, 0x1f6d8},
+}
+
 // digestText makes a text of n pieces: words of the vocabulary, letters of
 // the small ones, printable ASCII, white space and characters of all kinds.
 func digestText(r *rng, tok tokenizer.Tokenizer, n int) string {
@@ -130,10 +152,9 @@ func digestText(r *rng, tok tokenizer.Tokenizer, n int) string {
 			b.WriteByte(byte(' ' + r.next(95)))
 		case 5:
 			b.WriteString(spaces[r.next(len(spaces))])
-		case 6:
-			b.WriteRune(rune(0x80 + r.next(0x3000)))
-		case 7:
-			b.WriteRune(rune(0xE000 + r.next(0x20000)))
+		case 6, 7:
+			block := digestBlocks[r.next(len(digestBlocks))]
+			b.WriteRune(block[0] + rune(r.next(int(block[1]-block[0]))))
 		}
 	}
 	return b.String()
