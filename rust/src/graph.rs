@@ -151,10 +151,22 @@ impl Dim {
 
 /// A run of little-endian i64 borrowed from the dims table: a shape or an
 /// `ints` attribute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Ints<'a>(&'a [u8]);
 
+impl std::fmt::Debug for Ints<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 impl<'a> Ints<'a> {
+    /// A list over packed little-endian i64 values; trailing bytes that do
+    /// not make up one are dropped.
+    pub fn from_le_bytes(b: &'a [u8]) -> Ints<'a> {
+        Ints(b.get(..b.len() - b.len() % 8).unwrap_or(&[]))
+    }
+
     /// Number of entries.
     pub fn len(&self) -> usize {
         self.0.len() / 8

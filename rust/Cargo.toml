@@ -43,3 +43,7 @@ harness = false
 [[bench]]
 name = "state"
 harness = false
+
+[[bench]]
+name = "kernels"
+harness = false

@@ -74,6 +74,9 @@ pub enum Code {
     BadSignature,
     /// A valid signature by a key the caller does not trust.
     UntrustedSignature,
+    /// An operation breaks a type, shape or attribute rule of
+    /// spec/primitives.md. Not a file error: the caller asked for it.
+    InvalidOp,
     /// An I/O error outside the format (reading or writing a file).
     Io,
 }
@@ -115,6 +118,7 @@ impl Code {
             Code::Unsigned => "unsigned",
             Code::BadSignature => "bad-signature",
             Code::UntrustedSignature => "untrusted-signature",
+            Code::InvalidOp => "invalid-op",
             Code::Io => "io",
         }
     }

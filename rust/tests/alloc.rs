@@ -11,7 +11,10 @@
 
 mod common;
 
-use mim::{AttrValue, DType, File, GraphScratch, Scratch, TrainingScratch, ValueRef, Writer};
+use mim::graph::{Attr, Ints};
+use mim::{
+    AttrValue, DType, File, GraphScratch, Opcode, Scratch, TrainingScratch, ValueRef, Writer,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -164,6 +167,42 @@ fn warm_paths_allocate_nothing() {
         }
     });
     assert_eq!(n, 0, "dequantize allocated {n} times");
+
+    // Kernels, into tensors the caller holds.
+    let x = mim::Tensor::zeros(DType::F32, &[64, 96]).unwrap();
+    let mut half = mim::Tensor::zeros(DType::BF16, &[64, 96]).unwrap();
+    let mut y = mim::Tensor::zeros(DType::F32, &[64, 96]).unwrap();
+    let mut t = mim::Tensor::zeros(DType::F32, &[96, 64]).unwrap();
+    let mut sums = mim::Tensor::zeros(DType::F32, &[1, 96]).unwrap();
+    let (axes, perm) = (0i64.to_le_bytes(), 1i128.to_le_bytes());
+    let ints = |key, b| Attr {
+        key,
+        value: AttrValue::Ints(Ints::from_le_bytes(b)),
+    };
+    let to = Attr {
+        key: "to",
+        value: AttrValue::DType(DType::BF16),
+    };
+    let mode = Attr {
+        key: "mode",
+        value: AttrValue::String("add"),
+    };
+    let n = allocs(|| {
+        use mim::kernels::eval;
+        let x = [x.view(), x.view()];
+        for op in [Opcode::ADD, Opcode::MUL, Opcode::POW] {
+            eval(op, [], &x, &mut y.view_mut()).unwrap();
+        }
+        for op in [Opcode::EXP2, Opcode::SIN, Opcode::SQRT] {
+            eval(op, [], &x[..1], &mut y.view_mut()).unwrap();
+        }
+        eval(Opcode::CAST, [to], &x[..1], &mut half.view_mut()).unwrap();
+        let attrs = [ints("perm", &perm)];
+        eval(Opcode::PERMUTE, attrs, &x[..1], &mut t.view_mut()).unwrap();
+        let attrs = [mode, ints("axes", &axes)];
+        eval(Opcode::REDUCE, attrs, &x[..1], &mut sums.view_mut()).unwrap();
+    });
+    assert_eq!(n, 0, "kernels allocated {n} times");
 
     // A failed parse allocates only its error message.
     let mut bad = sample.clone();
