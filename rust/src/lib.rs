@@ -4,8 +4,9 @@
 //! (`.mim`) files, written from the spec with no dependencies. Three
 //! features, off by default, add some: `sign`, for signatures, adds
 //! `ed25519-dalek`; `remote`, for reading URLs, adds kinetio-http; and `tls`,
-//! for `https` ones, adds `rustls` and `webpki-roots`. The only `unsafe` is in two small modules that call the
-//! CPU's SHA-256 and vector instructions. It is the Rust counterpart of the
+//! for `https` ones, adds `rustls` and `webpki-roots`. The only
+//! `unsafe` is in three small modules: two call the CPU's SHA-256 and vector
+//! instructions, and one maps files into memory, for [`map`]. It is the Rust counterpart of the
 //! Go reference package and reads and writes the same bytes.
 //!
 //! ```
@@ -30,8 +31,8 @@
 //! allocate nothing.
 
 // `unsafe` is denied everywhere except `sha256_hw` and `simd`, which opt in
-// to reach the CPU's SHA and vector instructions and say why each use is
-// sound.
+// to reach the CPU's SHA and vector instructions, and `map`, to map files.
+// They say why each use is sound.
 #![deny(unsafe_code)]
 
 pub mod adapter;
@@ -52,6 +53,7 @@ mod json;
 pub mod kernels;
 #[cfg(feature = "sign")]
 mod keys;
+mod map;
 mod math;
 pub mod metadata;
 mod quant;
@@ -80,6 +82,7 @@ pub use format::*;
 pub use graph::{AttrValue, Graph, GraphBuf, GraphScratch, Opcode, ValueKind};
 #[cfg(feature = "sign")]
 pub use keys::{parse_public_keys, public_key_pem, SigningKey};
+pub use map::{map, Mapped};
 pub use metadata::{Metadata, MetadataView, Value, ValueRef};
 pub use quant::{dequantize, dequantize_par, quantize, PARALLEL_DEQUANTIZE_MIN};
 pub use sha256::Sha256;

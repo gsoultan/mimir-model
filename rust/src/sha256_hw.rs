@@ -1,6 +1,7 @@
 //! SHA-256 on the CPU's own SHA instructions (x86 SHA-NI, Arm SHA2).
 //!
-//! This is the only module in the crate that contains `unsafe`. The
+//! With `simd.rs` and `map.rs` this is the only module in the crate that
+//! contains `unsafe`. The
 //! instructions exist only on some CPUs, so each routine is compiled with
 //! its target feature and may be called only after a runtime check: that
 //! call is the one thing here the compiler cannot verify. Every load and

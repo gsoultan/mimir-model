@@ -2,8 +2,8 @@
 //! the fast paths: with the CPU's own vector instructions where it has
 //! them, and in plain Rust otherwise.
 //!
-//! With `sha256_hw.rs` this is the only module of the crate that contains
-//! `unsafe`. All of it is calls to instructions that the build target does
+//! With `sha256_hw.rs` and `map.rs` this is the only module of the crate that
+//! contains `unsafe`. All of it is calls to instructions that the build target does
 //! not promise, which is sound exactly when the CPU has them. A [`Simd`]
 //! type is proof of that: only [`Level::detect`] makes one, after asking
 //! the CPU. No function here takes a pointer or reads memory other than

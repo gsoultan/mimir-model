@@ -4,10 +4,10 @@ use super::{open_url, Options, Remote, Source};
 use crate::error::Result;
 use crate::interp::Until;
 use crate::sha256::Sha256;
+use crate::writer::create;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Puts the whole file at a URL, one that [`Remote::open`] takes, into a
 /// directory, and returns the path to read it from. If it is there already,
@@ -38,25 +38,12 @@ pub fn download(url: &str, dir: impl AsRef<Path>, until: &Until<'_>) -> Result<P
     let remote = Remote::with_source(Box::new(source), Options::default(), until)?;
     let bytes = remote.into_whole(until)?;
 
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let part = dir.join(format!("{name}.{}-{count}.part", std::process::id()));
     fs::create_dir_all(dir)?;
-    let written = write(&part, &bytes).and_then(|()| fs::rename(&part, &path));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&part);
+    if let Err(e) = create(&path, |w| Ok(w.write_all(&bytes)?)) {
         // Windows does not replace a file that another process has open.
         if identity.is_none() || !kept() {
-            return Err(e.into());
+            return Err(e);
         }
     }
     Ok(path)
-}
-
-/// The data is on the disk before the file gets its name: otherwise a power
-/// cut could leave a file of the right length and the wrong bytes.
-fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::File::create_new(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
 }
