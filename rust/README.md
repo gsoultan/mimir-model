@@ -88,6 +88,10 @@ are followed. S3 requests are signed with the usual `AWS_` variables, and
 `AWS_ENDPOINT_URL` names another store that speaks the protocol. A
 `remote::Source` of the caller's reads from anywhere else, and needs no feature.
 
+`remote::download` keeps a whole file in a directory, as does `mim-run
+-cache DIR`. The next start asks the server only whether the file is still the
+same version, by its `ETag`, and reads the copy.
+
 A file that changes while it is read, a server that does not answer range
 requests, and one that sends something other than it was asked for are errors.
 Failed requests are tried again a few times.
@@ -159,6 +163,9 @@ Both readers hash with the CPU's SHA instructions, so hash verification runs
 at the speed of the hardware (about 1.7 GB/s here) in either language. On a
 CPU without them this crate falls back to portable Rust, about 270 MB/s on
 the same machine.
+
+`mim::read` reads a large file on several threads: 1 GB that the system has
+in memory in 146 ms, where one thread takes 368 ms.
 
 `cargo bench --bench quant` and `go test -bench DequantizeAll -run xxx .`
 decode 4,194,304 elements to f32, both on 4 threads, on the same machine:

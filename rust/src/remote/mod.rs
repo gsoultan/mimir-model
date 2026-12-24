@@ -18,11 +18,16 @@
 //! # Ok::<(), mim::Error>(())
 //! ```
 //!
+//! [`download`] keeps whole files in a directory
+//! instead, so that the next start does not fetch them again.
+//!
 //! `http://` URLs, and `s3://bucket/key` ones at an `http://` endpoint, need
 //! the `remote` feature, which reads them with kinetio-http. `https://` ones,
 //! AWS's S3 among them, need the `tls` feature. A [`Source`] of the caller's
 //! needs neither.
 
+#[cfg(feature = "remote")]
+mod download;
 #[cfg(feature = "remote")]
 mod http;
 #[cfg(feature = "remote")]
@@ -30,6 +35,8 @@ mod s3;
 #[cfg(feature = "remote")]
 mod worker;
 
+#[cfg(feature = "remote")]
+pub use download::download;
 #[cfg(feature = "remote")]
 pub use http::{Http, HttpOptions};
 #[cfg(feature = "remote")]
@@ -123,6 +130,27 @@ pub fn is_url(name: &str) -> bool {
         .any(|scheme| name.starts_with(scheme))
 }
 
+/// Puts the file at a URL into a directory. Without the `remote` feature
+/// this is an error.
+#[cfg(not(feature = "remote"))]
+pub fn download(
+    url: &str,
+    dir: impl AsRef<std::path::Path>,
+    until: &Until<'_>,
+) -> Result<std::path::PathBuf> {
+    let _ = dir;
+    Remote::open(url, until).map(|_| std::path::PathBuf::new())
+}
+
+#[cfg(feature = "remote")]
+fn open_url(url: &str, until: &Until<'_>) -> Result<Http> {
+    if url.starts_with("s3://") {
+        let (bucket, key) = parse_s3_url(url)?;
+        return S3::from_env(bucket, key).open(HttpOptions::default(), until);
+    }
+    Http::open(url, HttpOptions::default(), until)
+}
+
 impl Remote {
     /// Opens an `http://` or `https://` URL, or an `s3://bucket/key` object
     /// with the credentials, region and endpoint (`AWS_ENDPOINT_URL`) of the
@@ -143,13 +171,7 @@ impl Remote {
     /// environment. It gives up when `until` says so.
     #[cfg(feature = "remote")]
     pub fn open(url: &str, until: &Until<'_>) -> Result<Remote> {
-        let source: Box<dyn Source> = match url.starts_with("s3://") {
-            true => {
-                let (bucket, key) = parse_s3_url(url)?;
-                Box::new(S3::from_env(bucket, key).open(HttpOptions::default(), until)?)
-            }
-            false => Box::new(Http::open(url, HttpOptions::default(), until)?),
-        };
+        let source = Box::new(open_url(url, until)?);
         Remote::with_source(source, Options::default(), until)
     }
 
@@ -276,6 +298,13 @@ impl Remote {
             Some(t) => Ok(f.tensor_data(&t)),
             None => bail!(NotFound, "tensor {name:?}"),
         }
+    }
+
+    /// Every byte of the file, also those that belong to nothing.
+    #[cfg(feature = "remote")]
+    fn into_whole(mut self, until: &Until<'_>) -> Result<Vec<u8>> {
+        self.read(vec![(0, self.buf.len())], until)?;
+        Ok(self.buf)
     }
 
     /// Whether every tensor was fetched.

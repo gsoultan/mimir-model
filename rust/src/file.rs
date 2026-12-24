@@ -7,6 +7,7 @@ use crate::dtype::{byte_size, DType};
 use crate::error::{bail, Code, Error, Result};
 use crate::format::*;
 use crate::sha256::Sha256;
+use std::sync::{Mutex, PoisonError};
 
 /// The decoded 64-byte preamble.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -770,7 +771,84 @@ pub fn read_outline(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
     Ok(all)
 }
 
-/// Reads a whole file into memory. Parse the result with [`File::parse`].
+/// Files shorter than two of these are read by one thread, and longer ones
+/// in parts of this size.
+const READ_PART: usize = 16 << 20;
+/// More threads than this do not read faster: memory is what limits them.
+const READ_THREADS: usize = 8;
+
+/// Reads a whole file into memory, a large one on several threads. Parse the
+/// result with [`File::parse`].
+///
+/// A file that is cut short while it is read is an error.
 pub fn read(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
-    Ok(std::fs::read(path)?)
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(READ_THREADS));
+    let size = crate::bytes::to_usize(meta.len())?;
+    let mut all = Vec::new();
+    if !meta.is_file() || size < 2 * READ_PART || threads < 2 || !cfg!(any(unix, windows)) {
+        std::io::Read::read_to_end(&mut f, &mut all)?;
+        return Ok(all);
+    }
+    // Ask first: making a zeroed vector aborts when there is no memory.
+    if all.try_reserve_exact(size).is_err() {
+        bail!(OverBudget, "cannot allocate {size} bytes");
+    }
+    drop(all);
+    let mut all = vec![0; size];
+    let parts = Mutex::new((0u64..).step_by(READ_PART).zip(all.chunks_mut(READ_PART)));
+    let failed = Mutex::new(None);
+    let work = || loop {
+        let next = parts.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some((at, part)) = next else {
+            return;
+        };
+        if let Err(e) = read_exact_at(&f, part, at) {
+            *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+            return;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // With fewer threads it takes longer.
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some(e) => Err(e.into()),
+        None => Ok(all),
+    }
+}
+
+/// Fills `to` with the bytes from offset `at`, whatever other threads read
+/// from the same file.
+fn read_exact_at(f: &std::fs::File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    while !to.is_empty() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(f, to, at);
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(f, to, at);
+        #[cfg(not(any(unix, windows)))]
+        let read: std::io::Result<usize> = {
+            let _ = f;
+            Err(std::io::ErrorKind::Unsupported.into())
+        };
+        match read {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                to = to.get_mut(n..).unwrap_or_default();
+                at += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
