@@ -2,7 +2,7 @@
 name = "mim"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.89"
 description = "Reader and writer for Mimir Model (.mim) files, written from the spec with no dependencies."
 license = "Apache-2.0"
 repository = "https://github.com/gsoultan/mimir-model"
@@ -21,6 +21,8 @@ categories = ["encoding", "science"]
 # vector instructions) and the allocation-counting test opt in.
 unsafe_code = "deny"
 missing_docs = "warn"
+# For the name of a lint below that older versions of clippy do not have.
+unknown_lints = "allow"
 
 [lints.clippy]
 # No panics in library code: fallible paths return `Result`.
@@ -31,6 +33,8 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+# A matter of style, new in 1.101: `as_chunks` for `chunks_exact`.
+chunks_exact_to_as_chunks = "allow"
 
 [[bench]]
 name = "container"
@@ -50,6 +54,10 @@ harness = false
 
 [[bench]]
 name = "interp"
+harness = false
+
+[[bench]]
+name = "generate"
 harness = false
 
 [[bench]]

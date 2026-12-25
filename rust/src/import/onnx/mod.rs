@@ -108,7 +108,7 @@ fn align(a: &mut Vec<i64>, b: &mut Vec<i64>) {
     let rank = a.len().max(b.len());
     for s in [a, b] {
         let ones = rank - s.len();
-        s.splice(..0, std::iter::repeat(1).take(ones));
+        s.splice(..0, std::iter::repeat_n(1, ones));
     }
 }
 

@@ -4,7 +4,7 @@
 use super::plan::{Builder, PlanAttr, Turns, Work, T};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Opcode};
-use crate::kernels::composite::{sortable, Conv};
+use crate::kernels::composite::{sortable, Conv, Linear, Tolerance};
 use crate::kernels::transformer::{self, Gate};
 use crate::tensor::Dims;
 use crate::{math, DType};
@@ -374,11 +374,13 @@ impl Builder<'_, '_> {
         }
         let mut y = if x.dtype == DType::F32 {
             let shape = with_axis(&x.shape, r - 1, n);
-            let work = match self.prog.fast {
-                true => Work::LinearFast(block),
-                false => Work::Linear,
+            let tolerance = match (self.prog.fast, block) {
+                (false, _) => Tolerance::Exact,
+                (true, None) => Tolerance::Close,
+                (true, Some(block)) => Tolerance::Rounded(block),
             };
-            self.step(work, &[x, w], x.dtype, &shape)?
+            let linear = Linear::new(&x.shape, &w.shape, tolerance)?;
+            self.step(Work::Linear(linear), &[x, w], x.dtype, &shape)?
         } else {
             let w = self.permute(w, &[1, 0])?;
             let w = self.reshape(w, &after_ones(r - 2, &[k, n])?)?;

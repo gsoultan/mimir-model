@@ -587,7 +587,7 @@ impl<'a> Graph<'a> {
             let off = u64_at(b, HEADER + 16 * i);
             let n = u64_at(b, HEADER + 16 * i + 8);
             // n is at most 2^28 here, so the product cannot overflow.
-            let table = if n > MAX_GRAPH_ROWS || off % 8 != 0 {
+            let table = if n > MAX_GRAPH_ROWS || !off.is_multiple_of(8) {
                 None
             } else {
                 sub(b, off, n * size as u64)

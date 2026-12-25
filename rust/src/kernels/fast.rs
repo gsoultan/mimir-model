@@ -9,77 +9,123 @@
 use super::composite::sized;
 use super::walk::Elem;
 use crate::error::Result;
-use crate::float::f16_to_f32;
 use crate::simd::{Job, Level, Simd};
 use crate::DType;
+
+/// Rows of activations multiplied side by side.
+const ABREAST: usize = 4;
 
 /// Rows of activations rounded to 8 bits, as `dequant_matmul_a8` allows
 /// (section 3.4): each block of 32 or 256 is integers `q` and a scale `d`
 /// with `|x - d q| <= d / 2`, `d` being the block's largest magnitude over
 /// 127.
+///
+/// Rows are kept in groups of `ABREAST`, and those left over in groups of
+/// one. Of each group, the first run of 32 of each row comes first, then
+/// the second of each, and so on. For the weights of a k-quant the runs are
+/// of 256: they are [`Block`]s.
 #[derive(Debug, Default)]
 pub(crate) struct Acts {
-    /// Elements of a row, and of a block.
-    k: usize,
-    block: usize,
-    /// i8s.
-    q: Vec<u8>,
-    /// The scale of each run of 32.
+    /// Runs of a row.
+    runs: usize,
+    /// Whether they are blocks.
+    blocks_of_8: bool,
+    /// Whether there is one scale for each 256.
+    long: bool,
+    /// i8s, and the scale of each run.
+    q: Vec<[u8; 32]>,
     d: Vec<f32>,
-    /// The sum of each run of 16 of `q`.
-    sums: Vec<i32>,
+    blocks: Vec<Block>,
     /// Whether each row could be rounded.
     ok: Vec<bool>,
 }
 
-/// One row of [`Acts`].
+/// 256 activations.
+#[derive(Clone, Debug, Default)]
+#[repr(C, align(64))]
+struct Block {
+    /// i8s, in 4 pairs of runs of 32.
+    q: [[[u8; 32]; 2]; 4],
+    /// The scale of each run, and the sums of its halves.
+    d: [f32; 8],
+    sums: [i16; 16],
+}
+
+/// A group of rows of [`Acts`].
 #[derive(Clone, Copy, Debug)]
-struct Row<'a> {
-    /// Whether the scale is the same throughout each run of 256.
-    long: bool,
-    q: &'a [u8],
+struct Group<'a> {
+    q: &'a [[u8; 32]],
     d: &'a [f32],
-    sums: &'a [i32],
+    blocks: &'a [Block],
 }
 
 impl Acts {
-    /// Rounds the rows of x, of k elements each, in blocks of `block`.
-    /// Rows with values that are not finite, or so large or small that the
-    /// scales would not do, are left for the f32 product.
-    pub(crate) fn set(&mut self, level: Level, x: &[f32], k: usize, block: usize) -> Result<()> {
-        (self.k, self.block) = (k, block);
+    /// Rounds the rows of x, of k elements each, in blocks of `block`, to
+    /// be multiplied by weights of dtype `w`. Rows with values that are not
+    /// finite, or so large or small that the scales would not do, are left
+    /// for the f32 product.
+    pub(crate) fn set(
+        &mut self,
+        level: Level,
+        x: &[f32],
+        k: usize,
+        block: usize,
+        w: DType,
+    ) -> Result<()> {
         let rows = x.len().checked_div(k).unwrap_or(0);
-        let q = sized(&mut self.q, x.len())?.chunks_exact_mut(k.max(1));
-        let d = sized(&mut self.d, x.len() / 32)?.chunks_exact_mut((k / 32).max(1));
-        let sums = sized(&mut self.sums, x.len() / 16)?.chunks_exact_mut((k / 16).max(1));
         let ok = sized(&mut self.ok, rows)?;
-        if k % block != 0 {
-            ok.fill(false);
+        ok.fill(false);
+        self.blocks_of_8 = matches!(w, DType::Q4_K | DType::Q6_K);
+        self.long = block == 256;
+        let run = if self.blocks_of_8 { 256 } else { 32 };
+        self.runs = k / run;
+        if !(block == 32 || block == 256) || !k.is_multiple_of(block) || !k.is_multiple_of(run) {
+            self.runs = 0;
             return Ok(());
         }
-        for ((((x, q), d), sums), ok) in x.chunks_exact(k).zip(q).zip(d).zip(sums).zip(ok) {
+        let n = self.runs * rows;
+        let (runs, blocks) = if self.blocks_of_8 { (0, n) } else { (n, 0) };
+        let (q, d) = (sized(&mut self.q, runs)?, sized(&mut self.d, runs)?);
+        let blocks = sized(&mut self.blocks, blocks)?;
+        let grouped = rows / ABREAST * ABREAST;
+        for (i, (x, ok)) in x.chunks_exact(k).zip(ok).enumerate() {
+            let (lane, step) = match i < grouped {
+                true => (i % ABREAST, ABREAST),
+                false => (0, 1),
+            };
+            let first = (i - lane) * self.runs + lane;
             *ok = level.run(Round {
                 x,
                 block,
-                q,
-                d,
-                sums,
+                q: q.get_mut(first..).unwrap_or(&mut []),
+                d: d.get_mut(first..).unwrap_or(&mut []),
+                blocks: blocks.get_mut(first..).unwrap_or(&mut []),
+                step,
             });
         }
         Ok(())
     }
 
-    fn row(&self, i: usize) -> Option<Row<'_>> {
-        let part = |n: usize| i * n..(i + 1) * n;
-        if !*self.ok.get(i)? {
-            return None;
-        }
-        Some(Row {
-            long: self.block == 256,
-            q: self.q.get(part(self.k))?,
-            d: self.d.get(part(self.k / 32))?,
-            sums: self.sums.get(part(self.k / 16))?,
+    /// The `n` rows from row `first` on, which are a group.
+    fn group(&self, first: usize, n: usize) -> Option<Group<'_>> {
+        let at = first * self.runs..(first + n) * self.runs;
+        Some(if self.blocks_of_8 {
+            Group {
+                q: &[],
+                d: &[],
+                blocks: self.blocks.get(at)?,
+            }
+        } else {
+            Group {
+                q: self.q.get(at.clone())?,
+                d: self.d.get(at)?,
+                blocks: &[],
+            }
         })
+    }
+
+    fn is_ok(&self, row: usize) -> bool {
+        self.ok.get(row) == Some(&true)
     }
 }
 
@@ -95,13 +141,15 @@ const LARGE: u32 = 0x5D80_0000; // 2^60
 /// The smallest: below it the inverse scale could overflow.
 const SMALL: u32 = 0x0D80_0000; // 2^-100
 
-/// Rounds a row of x (see [`Acts`]), or returns false.
+/// Rounds a row of x (see [`Acts`]), or returns false. The runs or blocks
+/// go to every `step`th place.
 struct Round<'a> {
     x: &'a [f32],
     block: usize,
-    q: &'a mut [u8],
+    q: &'a mut [[u8; 32]],
     d: &'a mut [f32],
-    sums: &'a mut [i32],
+    blocks: &'a mut [Block],
+    step: usize,
 }
 
 impl Job for Round<'_> {
@@ -109,218 +157,245 @@ impl Job for Round<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, _: S) -> bool {
-        // Added to a small number, it leaves the number rounded to nearest,
-        // ties to even, in the low bits.
-        const MAGIC: f32 = 12_582_912.0; // 1.5 * 2^23
-        let blocks = self
-            .x
-            .chunks_exact(self.block)
-            .zip(self.q.chunks_exact_mut(self.block))
-            .zip(self.d.chunks_exact_mut(self.block / 32));
-        for ((x, q), d) in blocks {
-            // Compared as integers, NaN is the largest of all.
-            let mut most = 0u32;
-            for x in x {
-                most = most.max(x.to_bits() & 0x7FFF_FFFF);
-            }
-            if most > LARGE || (most != 0 && most < SMALL) {
+        for (x, b) in arrays::<256, _>(self.x).zip(self.blocks.iter_mut().step_by(self.step)) {
+            let q = b.q.as_flattened_mut();
+            if !round(x, self.block, q.iter_mut().zip(&mut b.d)) {
                 return false;
             }
-            let most = f32::from_bits(most);
-            let inv = if most == 0.0 { 0.0 } else { 127.0 / most };
+            let halves = arrays::<16, _>(b.q.as_flattened().as_flattened());
+            for (s, q) in b.sums.iter_mut().zip(halves) {
+                *s = q.iter().map(|&q| i16::from(q as i8)).sum();
+            }
+        }
+        let q = self.q.iter_mut().step_by(self.step);
+        round(
+            self.x,
+            self.block,
+            q.zip(self.d.iter_mut().step_by(self.step)),
+        )
+    }
+}
+
+/// Rounds x, in blocks of `block`, to runs of 32 with a scale each, for as
+/// long as there are any.
+#[inline(always)]
+fn round<'a>(
+    x: &[f32],
+    block: usize,
+    mut to: impl ExactSizeIterator<Item = (&'a mut [u8; 32], &'a mut f32)>,
+) -> bool {
+    // Added to a small number, it leaves the number rounded to nearest, ties
+    // to even, in the low bits.
+    const MAGIC: f32 = 12_582_912.0; // 1.5 * 2^23
+    for x in x.chunks_exact(block) {
+        if to.len() == 0 {
+            break;
+        }
+        // Compared as integers, NaN is the largest of all.
+        let mut most = 0u32;
+        for x in x {
+            most = most.max(x.to_bits() & 0x7FFF_FFFF);
+        }
+        if most > LARGE || (most != 0 && most < SMALL) {
+            return false;
+        }
+        let most = f32::from_bits(most);
+        let inv = if most == 0.0 { 0.0 } else { 127.0 / most };
+        for (x, (q, d)) in arrays::<32, _>(x).zip(&mut to) {
             for (q, x) in q.iter_mut().zip(x) {
                 *q = (x * inv + MAGIC).to_bits() as u8;
             }
-            d.fill(most / 127.0);
+            *d = most / 127.0;
         }
-        for (s, q) in self.sums.iter_mut().zip(arrays::<16, _>(self.q)) {
-            *s = q.iter().map(|&q| i32::from(q as i8)).sum();
+    }
+    true
+}
+
+/// The products of a row of weights with a group of N rows of activations,
+/// computed side by side: the weights are fetched and unpacked once, and
+/// the CPU has other rows to work on while it waits for a sum. The result
+/// for each row is the same whatever N. `LONG` says that activations have
+/// one scale for each 256, and not for each 32.
+trait Rows {
+    fn dot<S: Simd, const N: usize, const LONG: bool>(s: S, w: &[u8], x: &Group<'_>) -> [f32; N];
+}
+
+/// q8_0: blocks of an f16 scale and 32 i8s.
+struct Q8_0;
+/// q4_0: blocks of an f16 scale and 32 values of 4 bits, less 8.
+struct Q4_0;
+/// q4_k (see `quant::q4_k`).
+struct Q4K;
+/// q6_k (see `quant::q6_k`).
+struct Q6K;
+
+impl Rows for Q8_0 {
+    #[inline(always)]
+    fn dot<S: Simd, const N: usize, const LONG: bool>(s: S, w: &[u8], x: &Group<'_>) -> [f32; N] {
+        let mut acc = [s.splat(0.0); N];
+        let x = arrays::<N, _>(x.q).zip(arrays::<N, _>(x.d));
+        for (w, (q, d)) in arrays::<34, _>(w).zip(x) {
+            if let ([a, b, ..], Some(w)) = (w, w.last_chunk()) {
+                add_run(s, s.bytes(w), s.splat_half([*a, *b]), q, d, &mut acc);
+            }
         }
-        true
+        sums(s, acc)
     }
 }
 
-/// A block's scale. In integer registers, though CPUs have an instruction
-/// for it: compilers use it in a way that waits for the last block's sum.
-#[inline(always)]
-fn scale(half: [u8; 2]) -> f32 {
-    f16_to_f32(u16::from_le_bytes(half))
-}
-
-/// A row of q8_0: blocks of an f16 scale and 32 i8s.
-#[inline(always)]
-fn dot_q8_0<S: Simd>(s: S, w: &[u8], x: &Row<'_>) -> f32 {
-    let mut acc = s.splat(0.0);
-    for ((w, q), d) in arrays::<34, _>(w).zip(arrays::<32, _>(x.q)).zip(x.d) {
-        if let ([a, b, ..], Some(w)) = (w, w.last_chunk()) {
-            let n = s.dot(s.bytes(w), s.bytes(q));
-            acc = s.mul_add(s.to_f(n), s.splat(scale([*a, *b]) * d), acc);
+impl Rows for Q4_0 {
+    #[inline(always)]
+    fn dot<S: Simd, const N: usize, const LONG: bool>(s: S, w: &[u8], x: &Group<'_>) -> [f32; N] {
+        let mut acc = [s.splat(0.0); N];
+        let x = arrays::<N, _>(x.q).zip(arrays::<N, _>(x.d));
+        for (w, (q, d)) in arrays::<18, _>(w).zip(x) {
+            if let ([a, b, ..], Some(w)) = (w, w.last_chunk()) {
+                add_run(s, s.nibbles(w), s.splat_half([*a, *b]), q, d, &mut acc);
+            }
         }
+        sums(s, acc)
     }
-    s.sum(acc)
 }
 
-/// A row of q4_0: blocks of an f16 scale and 32 values of 4 bits, less 8.
+/// Adds the products of 32 i8s, of scale `by`, with a run of each row.
 #[inline(always)]
-fn dot_q4_0<S: Simd>(s: S, w: &[u8], x: &Row<'_>) -> f32 {
-    let mut acc = s.splat(0.0);
-    for ((w, q), d) in arrays::<18, _>(w).zip(arrays::<32, _>(x.q)).zip(x.d) {
-        if let ([a, b, ..], Some(w)) = (w, w.last_chunk()) {
-            let n = s.dot(s.nibbles(w), s.bytes(q));
-            acc = s.mul_add(s.to_f(n), s.splat(scale([*a, *b]) * d), acc);
-        }
-    }
-    s.sum(acc)
-}
-
-/// Sums of a row in integers and the scales to apply to them. All products
-/// of a block of 256 with one activation scale add up in an i32: at most
-/// 256 * 127 * 63 * 127, below 2^28.
-#[derive(Clone, Copy)]
-struct Scaled<S: Simd> {
+fn add_run<S: Simd, const N: usize>(
     s: S,
-    acc: S::F,
-    n: S::I,
-}
-
-impl<S: Simd> Scaled<S> {
-    #[inline(always)]
-    fn new(s: S) -> Self {
-        Scaled {
-            s,
-            acc: s.splat(0.0),
-            n: s.ints(),
-        }
-    }
-
-    /// Adds products whose activations have the scale `d`, which matters
-    /// only if it is not the same for the whole block.
-    #[inline(always)]
-    fn add(&mut self, n: S::I, long: bool, d: f32) {
-        if long {
-            self.n = self.s.add_i(self.n, n);
-        } else {
-            let (s, n) = (self.s, self.s.to_f(n));
-            self.acc = s.mul_add(n, s.splat(d), self.acc);
-        }
-    }
-
-    /// Ends a block with one scale.
-    #[inline(always)]
-    fn end(&mut self, d: f32) {
-        let (s, n) = (self.s, self.s.to_f(self.n));
-        self.acc = s.mul_add(n, s.splat(d), self.acc);
-        self.n = s.ints();
+    w: S::B,
+    by: S::F,
+    q: &[[u8; 32]; N],
+    d: &[f32; N],
+    acc: &mut [S::F; N],
+) {
+    for ((q, d), acc) in q.iter().zip(d).zip(acc) {
+        let n = s.to_f(s.dot(w, s.bytes(q)));
+        *acc = s.mul_add(n, s.mul(by, s.splat(*d)), *acc);
     }
 }
 
-/// A row of q4_k (see `quant::q4_k`).
 #[inline(always)]
-fn dot_q4_k<S: Simd>(s: S, w: &[u8], x: &Row<'_>) -> f32 {
-    let (mut acc, mut low) = (Scaled::new(s), 0f32);
-    let blocks = arrays::<144, _>(w)
-        .zip(arrays::<256, _>(x.q))
-        .zip(arrays::<8, _>(x.d))
-        .zip(arrays::<16, _>(x.sums));
-    for (((w, q), d), sums) in blocks {
-        let ([a, b, c, e, ..], Some(w)) = (w, w.last_chunk::<140>()) else {
-            continue;
-        };
-        let (by, lowest) = (scale([*a, *b]), scale([*c, *e]));
-        let (Some(scales), Some(w)) = (w.first_chunk(), w.last_chunk::<128>()) else {
-            continue;
-        };
-        let (sc, mins) = crate::quant::scales_k4(scales);
-        let runs = arrays::<32, _>(w).zip(arrays::<64, _>(q));
-        for ((w, q), (sc, d)) in runs.zip(arrays::<2, _>(&sc).zip(arrays::<2, _>(d))) {
-            let (Some(q0), Some(q1)) = (q.first_chunk(), q.last_chunk()) else {
-                continue;
-            };
-            let ([s0, s1], [d0, d1], w) = (sc.map(i16::from), d, s.bytes(w));
-            acc.add(s.dot_by(s.low(w), s.bytes(q0), [s0; 2]), x.long, by * d0);
-            acc.add(s.dot_by(s.high(w), s.bytes(q1), [s1; 2]), x.long, by * d1);
-        }
-        let mins = arrays::<2, _>(sums).zip(mins);
-        let mins = mins.map(|([a, b], min)| (a + b) * i32::from(min));
-        let [d0, ..] = d;
-        if x.long {
-            acc.end(by * d0);
-            low += mins.sum::<i32>() as f32 * (lowest * d0);
-        } else {
-            low += mins
-                .zip(d)
-                .map(|(m, d)| m as f32 * (lowest * d))
-                .sum::<f32>();
-        }
+fn sums<S: Simd, const N: usize>(s: S, acc: [S::F; N]) -> [f32; N] {
+    let mut y = [0.0; N];
+    for (y, acc) in y.iter_mut().zip(acc) {
+        *y = s.sum(acc);
     }
-    s.sum(acc.acc) - low
+    y
 }
 
-/// A row of q6_k (see `quant::q6_k`).
-#[inline(always)]
-fn dot_q6_k<S: Simd>(s: S, w: &[u8], x: &Row<'_>) -> f32 {
-    let (mut acc, mut low) = (Scaled::new(s), 0f32);
-    let blocks = arrays::<210, _>(w)
-        .zip(arrays::<256, _>(x.q))
-        .zip(arrays::<8, _>(x.d))
-        .zip(arrays::<16, _>(x.sums));
-    for (((w, q), d), sums) in blocks {
-        let (lows, w) = w.split_at(128);
-        let (highs, w) = w.split_at(64);
-        let (sc, [a, b]) = (
-            w.iter().map(|&b| i16::from(b as i8)),
-            w.last_chunk().copied().unwrap_or([0; 2]),
-        );
-        let mut by = [0i16; 16];
-        for (by, sc) in by.iter_mut().zip(sc) {
-            *by = sc;
-        }
-        let by_all = scale([a, b]);
-        let halves = arrays::<64, _>(lows)
-            .zip(arrays::<32, _>(highs))
-            .zip(arrays::<128, _>(q))
-            .zip(arrays::<8, _>(&by).zip(arrays::<4, _>(d)));
-        for (((lows, highs), q), ([b0, b1, b2, b3, b4, b5, b6, b7], [d0, d1, d2, d3])) in halves {
-            let (Some(l0), Some(l1)) = (lows.first_chunk(), lows.last_chunk()) else {
-                continue;
+/// The products of a k-quant's block with a block of each of N rows.
+struct Products<'x, S: Simd, const N: usize, const LONG: bool> {
+    s: S,
+    /// The block's scale.
+    by: S::F,
+    x: &'x [Block; N],
+    /// Sums whose activations have one scale: at most 256 * 127 * 63 * 127,
+    /// below 2^28.
+    n: [S::II; N],
+}
+
+impl<'x, S: Simd, const N: usize, const LONG: bool> Products<'x, S, N, LONG> {
+    #[inline(always)]
+    fn new(s: S, by: S::F, x: &'x [Block; N]) -> Self {
+        let n = [s.pair_of_ints(); N];
+        Products { s, by, x, n }
+    }
+
+    /// Adds those of pair `i` of runs, with a factor for each half of each.
+    #[inline(always)]
+    fn add(&mut self, i: usize, w: S::BB, by: &[i16; 4], acc: &mut [S::F; N]) {
+        let s = self.s;
+        for ((x, n), acc) in self.x.iter().zip(&mut self.n).zip(acc) {
+            let Some(q) = x.q.get(i) else {
+                return;
             };
-            let (Some((q0, q)), Some(q3)) = (q.split_first_chunk(), q.last_chunk()) else {
+            let q = s.pair(q);
+            if LONG {
+                *n = s.add_dot_by(*n, w, q, by);
                 continue;
-            };
-            let Some((q1, q)) = q.split_first_chunk() else {
-                continue;
-            };
-            let Some(q2) = q.first_chunk() else {
-                continue;
-            };
-            let (l0, l1, h) = (s.bytes(l0), s.bytes(l1), s.bytes(highs));
-            let w = s.six::<0>(s.low(l0), h);
-            acc.add(s.dot_by(w, s.bytes(q0), [*b0, *b1]), x.long, by_all * d0);
-            let w = s.six::<2>(s.low(l1), h);
-            acc.add(s.dot_by(w, s.bytes(q1), [*b2, *b3]), x.long, by_all * d1);
-            let w = s.six::<4>(s.high(l0), h);
-            acc.add(s.dot_by(w, s.bytes(q2), [*b4, *b5]), x.long, by_all * d2);
-            let w = s.six::<6>(s.high(l1), h);
-            acc.add(s.dot_by(w, s.bytes(q3), [*b6, *b7]), x.long, by_all * d3);
-        }
-        // The values are stored with 32 added.
-        let extra = sums
-            .iter()
-            .zip(by)
-            .map(|(sum, by)| 32 * sum * i32::from(by));
-        let [d0, ..] = d;
-        if x.long {
-            acc.end(by_all * d0);
-            low += extra.sum::<i32>() as f32 * (by_all * d0);
-        } else {
-            let d = d.iter().flat_map(|d| [d, d]);
-            low += extra
-                .zip(d)
-                .map(|(e, d)| e as f32 * (by_all * d))
-                .sum::<f32>();
+            }
+            let p = s.halves(s.add_dot_by(s.pair_of_ints(), w, q, by));
+            for (p, d) in p.into_iter().zip(x.d.iter().skip(2 * i)) {
+                *acc = s.mul_add(s.to_f(p), s.mul(self.by, s.splat(*d)), *acc);
+            }
         }
     }
-    s.sum(acc.acc) - low
+
+    /// Ends the block. Its weights were taken for more than they are, by
+    /// `more` in each half of a run, times `of`.
+    #[inline(always)]
+    fn end(self, more: &[i16; 16], of: S::F, acc: &mut [S::F; N]) {
+        let s = self.s;
+        for ((x, n), acc) in self.x.iter().zip(self.n).zip(acc) {
+            let d = s.load(&x.d);
+            if LONG {
+                let [a, b] = s.halves(n);
+                *acc = s.mul_add(s.to_f(s.add_i(a, b)), s.mul(self.by, d), *acc);
+            }
+            let low = s.to_f(s.madd(&x.sums, more));
+            *acc = s.sub(*acc, s.mul(low, s.mul(of, d)));
+        }
+    }
+}
+
+impl Rows for Q4K {
+    #[inline(always)]
+    fn dot<S: Simd, const N: usize, const LONG: bool>(s: S, w: &[u8], x: &Group<'_>) -> [f32; N] {
+        let mut acc = [s.splat(0.0); N];
+        for (w, x) in arrays::<144, _>(w).zip(arrays::<N, _>(x.blocks)) {
+            let ([a, b, c, e, ..], Some(w)) = (w, w.last_chunk::<140>()) else {
+                continue;
+            };
+            let (Some(scales), Some(w)) = (w.first_chunk(), w.last_chunk::<128>()) else {
+                continue;
+            };
+            let (by, mins) = crate::quant::scales_k4(scales);
+            let by = s.twice(by);
+            let mut all = Products::<S, N, LONG>::new(s, s.splat_half([*a, *b]), x);
+            // The low halves of 32 bytes are a run and the high ones the next.
+            let runs = arrays::<32, _>(w).zip(arrays::<4, _>(&by));
+            for (i, (w, by)) in runs.enumerate() {
+                let w = s.bytes(w);
+                all.add(i, s.join(s.low(w), s.high(w)), by, &mut acc);
+            }
+            all.end(&s.twice(mins), s.splat_half([*c, *e]), &mut acc);
+        }
+        sums(s, acc)
+    }
+}
+
+impl Rows for Q6K {
+    #[inline(always)]
+    fn dot<S: Simd, const N: usize, const LONG: bool>(s: S, w: &[u8], x: &Group<'_>) -> [f32; N] {
+        let mut acc = [s.splat(0.0); N];
+        for (w, x) in arrays::<210, _>(w).zip(arrays::<N, _>(x.blocks)) {
+            let (lows, w) = w.split_at(128);
+            let (highs, w) = w.split_at(64);
+            let scale = s.splat_half(w.last_chunk().copied().unwrap_or([0; 2]));
+            // The values are stored with 32 added.
+            let (mut by, mut more) = ([0i16; 16], [0i16; 16]);
+            for ((by, more), w) in by.iter_mut().zip(&mut more).zip(w) {
+                *by = i16::from(*w as i8);
+                *more = 32 * *by;
+            }
+            let mut all = Products::<S, N, LONG>::new(s, scale, x);
+            let halves = arrays::<64, _>(lows).zip(arrays::<32, _>(highs));
+            for (i, ((lows, highs), by)) in halves.zip(arrays::<8, _>(&by)).enumerate() {
+                let (Some(l0), Some(l1)) = (lows.first_chunk(), lows.last_chunk()) else {
+                    continue;
+                };
+                let (Some(by0), Some(by1)) = (by.first_chunk(), by.last_chunk()) else {
+                    continue;
+                };
+                let (l0, l1, h) = (s.bytes(l0), s.bytes(l1), s.bytes(highs));
+                let w = s.join(s.six::<0>(s.low(l0), h), s.six::<2>(s.low(l1), h));
+                all.add(2 * i, w, by0, &mut acc);
+                let w = s.join(s.six::<4>(s.high(l0), h), s.six::<6>(s.high(l1), h));
+                all.add(2 * i + 1, w, by1, &mut acc);
+            }
+            all.end(&more, scale, &mut acc);
+        }
+        sums(s, acc)
+    }
 }
 
 /// Whether rows of `dt` can be multiplied by activations of 8 bits.
@@ -419,24 +494,22 @@ impl Job for Multiply<'_, '_> {
     fn run<S: Simd>(self, s: S) {
         let Multiply { p, row, y } = self;
         match p.dtype {
-            DType::Q8_0 => multiply(s, p, row, y, dot_q8_0),
-            DType::Q4_0 => multiply(s, p, row, y, dot_q4_0),
-            DType::Q4_K => multiply(s, p, row, y, dot_q4_k),
-            DType::Q6_K => multiply(s, p, row, y, dot_q6_k),
-            _ => multiply(s, p, row, y, |_, _, _| f32::NAN),
+            DType::Q8_0 => multiply::<S, Q8_0>(s, p, row, y),
+            DType::Q4_0 => multiply::<S, Q4_0>(s, p, row, y),
+            DType::Q4_K => multiply::<S, Q4K>(s, p, row, y),
+            DType::Q6_K => multiply::<S, Q6K>(s, p, row, y),
+            // Never with rounded activations.
+            _ => multiply::<S, Q8_0>(s, p, row, y),
         }
     }
 }
 
-const AHEAD: usize = 8192;
+/// How far ahead weights are asked for, which takes about twice as long as
+/// multiplying them when they come from memory.
+const AHEAD: usize = 4096;
+
 #[inline(always)]
-fn multiply<S: Simd>(
-    s: S,
-    p: &Product<'_>,
-    row: &mut [f32],
-    y: &mut [f32],
-    f: impl Fn(S, &[u8], &Row<'_>) -> f32,
-) {
+fn multiply<S: Simd, R: Rows>(s: S, p: &Product<'_>, row: &mut [f32], y: &mut [f32]) {
     let xs = || p.x.chunks_exact(p.k.max(1));
     let rows = xs().len().max(1);
     let row_bytes = p.row_bytes.max(1);
@@ -445,24 +518,59 @@ fn multiply<S: Simd>(
         if let Some(next) = ahead.next() {
             s.prefetch(next);
         }
-        let mut decoded = false;
-        for (i, (x, y)) in xs().zip(y).enumerate() {
-            if let Some(x) = p.acts.and_then(|a| a.row(i)) {
-                let n = f(s, w, &x);
-                // A scale that is not finite makes the sum so.
-                if n.is_finite() {
-                    *y = n;
-                    continue;
-                }
+        // Whether any product is still to be made, or made again because it
+        // is not finite, as it is if one of the scales is not.
+        let mut left = p.acts.is_none();
+        if let Some(acts) = p.acts {
+            let mut fours = y.chunks_exact_mut(ABREAST);
+            let mut i = 0;
+            for y in &mut fours {
+                left |= several::<S, R, ABREAST>(s, w, acts, i, y);
+                i += ABREAST;
             }
-            if !decoded {
-                crate::quant::decode(p.dtype, w, row);
-                decoded = true;
+            for y in fours.into_remainder().chunks_exact_mut(1) {
+                left |= several::<S, R, 1>(s, w, acts, i, y);
+                i += 1;
+            }
+        }
+        if !left {
+            continue;
+        }
+        crate::quant::decode(p.dtype, w, row);
+        for (x, y) in xs().zip(y) {
+            if p.acts.is_some() && y.is_finite() {
+                continue;
             }
             let n = dot(s, x, &*row);
             *y = if n.is_finite() { n } else { dot_exact(row, x) };
         }
     }
+}
+
+/// Products with the N rows of activations from row `first` on: NaN for
+/// those that were not rounded. Returns whether any is not finite.
+#[inline(always)]
+fn several<S: Simd, R: Rows, const N: usize>(
+    s: S,
+    w: &[u8],
+    acts: &Acts,
+    first: usize,
+    y: &mut [f32],
+) -> bool {
+    let Some(x) = acts.group(first, N) else {
+        y.fill(f32::NAN);
+        return true;
+    };
+    let all = match acts.long {
+        true => R::dot::<S, N, true>(s, w, &x),
+        false => R::dot::<S, N, false>(s, w, &x),
+    };
+    let mut missing = false;
+    for (i, (y, n)) in y.iter_mut().zip(all).enumerate() {
+        *y = if acts.is_ok(first + i) { n } else { f32::NAN };
+        missing |= !y.is_finite();
+    }
+    missing
 }
 
 /// Reads little-endian f32s.

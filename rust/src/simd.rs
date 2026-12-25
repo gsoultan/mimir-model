@@ -25,6 +25,10 @@ pub(crate) trait Simd: Copy {
     type I: Copy;
     /// 8 f32s.
     type F: Copy;
+    /// 64 bytes.
+    type BB: Copy;
+    /// 16 i32s.
+    type II: Copy;
 
     fn bytes(self, x: &[u8; 32]) -> Self::B;
     /// The low 4 bits of each of 16 bytes, and then the high ones, less 8.
@@ -41,7 +45,20 @@ pub(crate) trait Simd: Copy {
     /// The sums of 4 products of a byte of at most 63 and an i8, times a
     /// factor: `by[0]` for the first 16 bytes and `by[1]` for the rest.
     fn dot_by(self, w: Self::B, x: Self::B, by: [i16; 2]) -> Self::I;
-    fn ints(self) -> Self::I;
+    /// Two vectors of bytes as one.
+    fn join(self, low: Self::B, high: Self::B) -> Self::BB;
+    fn pair(self, x: &[[u8; 32]; 2]) -> Self::BB;
+    fn pair_of_ints(self) -> Self::II;
+    /// Adds to `sums` what `dot_by` gives for each half, with a factor for
+    /// each 16 bytes.
+    fn add_dot_by(self, sums: Self::II, w: Self::BB, x: Self::BB, by: &[i16; 4]) -> Self::II;
+    fn halves(self, x: Self::II) -> [Self::I; 2];
+    /// The sums of two products each.
+    fn madd(self, a: &[i16; 16], b: &[i16; 16]) -> Self::I;
+    /// Each byte twice.
+    fn twice(self, x: [u8; 8]) -> [i16; 16];
+    /// A little-endian f16, in each lane.
+    fn splat_half(self, x: [u8; 2]) -> Self::F;
     fn add_i(self, a: Self::I, b: Self::I) -> Self::I;
     fn to_f(self, x: Self::I) -> Self::F;
 
@@ -142,6 +159,8 @@ enum Kind {
     Plain,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
 }
 
 /// Work that runs on whichever vectors the CPU has. `run` must be
@@ -159,6 +178,12 @@ impl Level {
             if std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("f16c")
             {
+                if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vnni")
+                {
+                    return Level(Kind::Avx512);
+                }
                 return Level(Kind::Avx2);
             }
         }
@@ -168,8 +193,16 @@ impl Level {
     /// Every level this CPU has, to test each.
     #[cfg(test)]
     pub(crate) fn all() -> Vec<Level> {
-        let mut all = vec![Level(Kind::Plain), Level::detect()];
-        all.dedup();
+        let mut all = vec![Level(Kind::Plain)];
+        let best = Level::detect();
+        #[cfg(target_arch = "x86_64")]
+        if best.0 == Kind::Avx512 {
+            // Such a CPU has what the lower level needs too.
+            all.push(Level(Kind::Avx2));
+        }
+        if best.0 != Kind::Plain {
+            all.push(best);
+        }
         all
     }
 
@@ -182,6 +215,10 @@ impl Level {
             // the features `x86::run` is compiled for on this CPU.
             #[allow(unsafe_code)]
             Kind::Avx2 => unsafe { x86::run(job) },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: as above, for `x86::run_512`.
+            #[allow(unsafe_code)]
+            Kind::Avx512 => unsafe { x86::run_512(job) },
         }
     }
 }
@@ -207,6 +244,8 @@ impl Simd for Plain {
     type B = [u8; 32];
     type I = [i32; 8];
     type F = [f32; 8];
+    type BB = [[u8; 32]; 2];
+    type II = [[i32; 8]; 2];
 
     #[inline(always)]
     fn bytes(self, x: &[u8; 32]) -> [u8; 32] {
@@ -257,8 +296,62 @@ impl Simd for Plain {
     }
 
     #[inline(always)]
-    fn ints(self) -> [i32; 8] {
-        [0; 8]
+    fn join(self, low: [u8; 32], high: [u8; 32]) -> [[u8; 32]; 2] {
+        [low, high]
+    }
+
+    #[inline(always)]
+    fn pair(self, x: &[[u8; 32]; 2]) -> [[u8; 32]; 2] {
+        *x
+    }
+
+    #[inline(always)]
+    fn pair_of_ints(self) -> [[i32; 8]; 2] {
+        [[0; 8]; 2]
+    }
+
+    #[inline(always)]
+    fn add_dot_by(
+        self,
+        [s0, s1]: [[i32; 8]; 2],
+        [w0, w1]: [[u8; 32]; 2],
+        [x0, x1]: [[u8; 32]; 2],
+        &[a, b, c, d]: &[i16; 4],
+    ) -> [[i32; 8]; 2] {
+        [
+            self.add_i(s0, self.dot_by(w0, x0, [a, b])),
+            self.add_i(s1, self.dot_by(w1, x1, [c, d])),
+        ]
+    }
+
+    #[inline(always)]
+    fn halves(self, x: [[i32; 8]; 2]) -> [[i32; 8]; 2] {
+        x
+    }
+
+    #[inline(always)]
+    fn madd(self, a: &[i16; 16], b: &[i16; 16]) -> [i32; 8] {
+        let mut y = [0; 8];
+        for ((y, a), b) in y.iter_mut().zip(a.chunks_exact(2)).zip(b.chunks_exact(2)) {
+            for (a, b) in a.iter().zip(b) {
+                *y += i32::from(*a) * i32::from(*b);
+            }
+        }
+        y
+    }
+
+    #[inline(always)]
+    fn twice(self, x: [u8; 8]) -> [i16; 16] {
+        let mut y = [0; 16];
+        for (y, x) in y.chunks_exact_mut(2).zip(x) {
+            y.fill(i16::from(x));
+        }
+        y
+    }
+
+    #[inline(always)]
+    fn splat_half(self, x: [u8; 2]) -> [f32; 8] {
+        [f16_to_f32(u16::from_le_bytes(x)); 8]
     }
 
     #[inline(always)]
@@ -389,6 +482,8 @@ mod x86 {
         type B = __m256i;
         type I = __m256i;
         type F = __m256;
+        type BB = [__m256i; 2];
+        type II = [__m256i; 2];
 
         #[inline(always)]
         fn bytes(self, x: &[u8; 32]) -> __m256i {
@@ -443,8 +538,64 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn ints(self) -> __m256i {
-            cpu!(_mm256_setzero_si256())
+        fn join(self, low: __m256i, high: __m256i) -> [__m256i; 2] {
+            [low, high]
+        }
+
+        #[inline(always)]
+        fn pair(self, [a, b]: &[[u8; 32]; 2]) -> [__m256i; 2] {
+            [self.bytes(a), self.bytes(b)]
+        }
+
+        #[inline(always)]
+        fn pair_of_ints(self) -> [__m256i; 2] {
+            [cpu!(_mm256_setzero_si256()); 2]
+        }
+
+        #[inline(always)]
+        fn add_dot_by(
+            self,
+            [s0, s1]: [__m256i; 2],
+            [w0, w1]: [__m256i; 2],
+            [x0, x1]: [__m256i; 2],
+            &[a, b, c, d]: &[i16; 4],
+        ) -> [__m256i; 2] {
+            [
+                self.add_i(s0, self.dot_by(w0, x0, [a, b])),
+                self.add_i(s1, self.dot_by(w1, x1, [c, d])),
+            ]
+        }
+
+        #[inline(always)]
+        fn halves(self, x: [__m256i; 2]) -> [__m256i; 2] {
+            x
+        }
+
+        #[inline(always)]
+        fn madd(self, a: &[i16; 16], b: &[i16; 16]) -> __m256i {
+            cpu!(_mm256_madd_epi16(
+                _mm256_loadu_si256(a.as_ptr().cast()),
+                _mm256_loadu_si256(b.as_ptr().cast()),
+            ))
+        }
+
+        #[inline(always)]
+        fn twice(self, x: [u8; 8]) -> [i16; 16] {
+            let mut y = [0; 16];
+            cpu!({
+                let x = _mm_cvtsi64_si128(i64::from_le_bytes(x));
+                let x = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(x, x));
+                _mm256_storeu_si256(y.as_mut_ptr().cast(), x);
+            });
+            y
+        }
+
+        #[inline(always)]
+        fn splat_half(self, x: [u8; 2]) -> __m256 {
+            cpu!({
+                let x = _mm_cvtsi32_si128(i32::from(u16::from_le_bytes(x)));
+                _mm256_broadcastss_ps(_mm_cvtph_ps(x))
+            })
         }
 
         #[inline(always)]
@@ -539,6 +690,217 @@ mod x86 {
             }
         }
     }
+    /// As [`Avx2`], with registers of 64 bytes for pairs. Only [`run_512`]
+    /// makes one.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Avx512(Avx2);
+
+    /// # Safety
+    /// The CPU must support AVX2, F16C, and AVX-512 F, BW and VNNI.
+    #[target_feature(enable = "avx2,f16c,avx512f,avx512bw,avx512vnni")]
+    pub(super) unsafe fn run_512<J: Job>(job: J) -> J::Out {
+        job.run(Avx512(Avx2(())))
+    }
+
+    /// Calls instructions of AVX-512 F, BW or VNNI.
+    macro_rules! cpu_512 {
+        ($e:expr) => {
+            // SAFETY: as for `cpu`, with `Avx512` and `run_512`.
+            unsafe { $e }
+        };
+    }
+
+    impl Simd for Avx512 {
+        type B = __m256i;
+        type I = __m256i;
+        type F = __m256;
+        type BB = __m512i;
+        type II = __m512i;
+
+        #[inline(always)]
+        fn join(self, low: __m256i, high: __m256i) -> __m512i {
+            cpu_512!(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high))
+        }
+
+        #[inline(always)]
+        fn pair(self, x: &[[u8; 32]; 2]) -> __m512i {
+            cpu_512!(_mm512_loadu_si512(x.as_ptr().cast()))
+        }
+
+        #[inline(always)]
+        fn pair_of_ints(self) -> __m512i {
+            cpu_512!(_mm512_setzero_si512())
+        }
+
+        #[inline(always)]
+        fn add_dot_by(self, sums: __m512i, w: __m512i, x: __m512i, by: &[i16; 4]) -> __m512i {
+            cpu_512!({
+                // All four factors in each 16 bytes, of which each then
+                // takes its own.
+                let by = _mm512_set1_epi64(by.as_ptr().cast::<i64>().read_unaligned());
+                let own = _mm512_set_epi32(
+                    0x0706_0706,
+                    0x0706_0706,
+                    0x0706_0706,
+                    0x0706_0706,
+                    0x0504_0504,
+                    0x0504_0504,
+                    0x0504_0504,
+                    0x0504_0504,
+                    0x0302_0302,
+                    0x0302_0302,
+                    0x0302_0302,
+                    0x0302_0302,
+                    0x0100_0100,
+                    0x0100_0100,
+                    0x0100_0100,
+                    0x0100_0100,
+                );
+                let by = _mm512_shuffle_epi8(by, own);
+                _mm512_dpwssd_epi32(sums, _mm512_maddubs_epi16(w, x), by)
+            })
+        }
+
+        #[inline(always)]
+        fn halves(self, x: __m512i) -> [__m256i; 2] {
+            cpu_512!([_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64::<1>(x)])
+        }
+
+        #[inline(always)]
+        fn madd(self, a: &[i16; 16], b: &[i16; 16]) -> __m256i {
+            self.0.madd(a, b)
+        }
+
+        #[inline(always)]
+        fn twice(self, x: [u8; 8]) -> [i16; 16] {
+            self.0.twice(x)
+        }
+
+        #[inline(always)]
+        fn splat_half(self, x: [u8; 2]) -> __m256 {
+            self.0.splat_half(x)
+        }
+
+        #[inline(always)]
+        fn bytes(self, x: &[u8; 32]) -> __m256i {
+            self.0.bytes(x)
+        }
+
+        #[inline(always)]
+        fn nibbles(self, x: &[u8; 16]) -> __m256i {
+            self.0.nibbles(x)
+        }
+
+        #[inline(always)]
+        fn low(self, x: __m256i) -> __m256i {
+            self.0.low(x)
+        }
+
+        #[inline(always)]
+        fn high(self, x: __m256i) -> __m256i {
+            self.0.high(x)
+        }
+
+        #[inline(always)]
+        fn six<const N: i32>(self, lo: __m256i, bits: __m256i) -> __m256i {
+            self.0.six::<N>(lo, bits)
+        }
+
+        #[inline(always)]
+        fn dot(self, w: __m256i, x: __m256i) -> __m256i {
+            self.0.dot(w, x)
+        }
+
+        #[inline(always)]
+        fn dot_by(self, w: __m256i, x: __m256i, by: [i16; 2]) -> __m256i {
+            self.0.dot_by(w, x, by)
+        }
+
+        #[inline(always)]
+        fn add_i(self, a: __m256i, b: __m256i) -> __m256i {
+            self.0.add_i(a, b)
+        }
+
+        #[inline(always)]
+        fn to_f(self, x: __m256i) -> __m256 {
+            self.0.to_f(x)
+        }
+
+        #[inline(always)]
+        fn splat(self, x: f32) -> __m256 {
+            self.0.splat(x)
+        }
+
+        #[inline(always)]
+        fn load(self, x: &[f32; 8]) -> __m256 {
+            self.0.load(x)
+        }
+
+        #[inline(always)]
+        fn half(self, x: &[u8; 16]) -> __m256 {
+            self.0.half(x)
+        }
+
+        #[inline(always)]
+        fn store(self, x: __m256) -> [f32; 8] {
+            self.0.store(x)
+        }
+
+        #[inline(always)]
+        fn add(self, a: __m256, b: __m256) -> __m256 {
+            self.0.add(a, b)
+        }
+
+        #[inline(always)]
+        fn mul(self, a: __m256, b: __m256) -> __m256 {
+            self.0.mul(a, b)
+        }
+
+        #[inline(always)]
+        fn sub(self, a: __m256, b: __m256) -> __m256 {
+            self.0.sub(a, b)
+        }
+
+        #[inline(always)]
+        fn div(self, a: __m256, b: __m256) -> __m256 {
+            self.0.div(a, b)
+        }
+
+        #[inline(always)]
+        fn max(self, a: __m256, b: __m256) -> __m256 {
+            self.0.max(a, b)
+        }
+
+        #[inline(always)]
+        fn min(self, a: __m256, b: __m256) -> __m256 {
+            self.0.min(a, b)
+        }
+
+        #[inline(always)]
+        fn by_sign(self, x: __m256, a: __m256, b: __m256) -> __m256 {
+            self.0.by_sign(x, a, b)
+        }
+
+        #[inline(always)]
+        fn pow2(self, x: __m256) -> __m256 {
+            self.0.pow2(x)
+        }
+
+        #[inline(always)]
+        fn load_le(self, x: &[u8; 32]) -> __m256 {
+            self.0.load_le(x)
+        }
+
+        #[inline(always)]
+        fn store_le(self, x: __m256, to: &mut [u8; 32]) {
+            self.0.store_le(x, to)
+        }
+
+        #[inline(always)]
+        fn prefetch(self, x: &[u8]) {
+            self.0.prefetch(x)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +937,13 @@ mod tests {
             let mut le = [0; 32];
             s.store_le(a, &mut le);
             let six = s.six::<2>(s.low(w), x);
+            let (w2, x2) = (s.join(six, s.low(w)), s.pair(&[*self.x, *self.x]));
+            let sums = s.add_dot_by(s.pair_of_ints(), w2, x2, &[-32, 31, 127, -128]);
+            let shorts = &mut [0; 16];
+            for (y, x) in shorts.iter_mut().zip(self.w.chunks(2)) {
+                *y = i16::from_le_bytes([x[0], x[1]]);
+            }
+            let [low, high] = s.halves(s.add_dot_by(sums, w2, x2, &[1, 2, -3, 4]));
             vec![
                 bits(s.add(a, b)),
                 bits(s.sub(a, b)),
@@ -598,6 +967,10 @@ mod tests {
                 ints(s.dot(s.nibbles(half), x)),
                 ints(s.dot_by(six, x, [-32, 31])),
                 ints(s.dot_by(s.low(x), x, [9, -7])),
+                ints(low),
+                ints(high),
+                ints(s.madd(shorts, &s.twice(*self.x.last_chunk().unwrap()))),
+                bits(s.splat_half(*self.w.first_chunk().unwrap())),
             ]
         }
     }
