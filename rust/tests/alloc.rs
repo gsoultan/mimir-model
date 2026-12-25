@@ -280,6 +280,26 @@ fn warm_paths_allocate_nothing() {
         }
     }
 
+    // Writing text with a language model: a token at a time, picked and drawn.
+    let (_, bytes) = models.iter().find(|m| m.0 == "tiny-q4km").unwrap();
+    let file = File::parse(bytes).unwrap();
+    let model = mim::generate::LanguageModel::load(&file).unwrap();
+    model.program().with_threads(3, |w| {
+        let mut g = model.generation(w.session().unwrap());
+        g.feed(&[1, 362, 366]).unwrap();
+        g.feed(&[267]).unwrap();
+        let mut greedy = mim::generate::Sampler::greedy();
+        let mut drawn = mim::generate::Sampler::new(0.8, 1);
+        let mut id = 318;
+        let n = allocs(|| {
+            for _ in 0..20 {
+                id = greedy.pick(g.feed(&[id]).unwrap());
+                id = drawn.pick(g.feed(&[id]).unwrap());
+            }
+        });
+        assert_eq!(n, 0, "generating allocated {n} times");
+    });
+
     // Tokenizers, with an encoder and buffers that have grown once: words it
     // remembers, words it does not, and one too long to remember.
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
