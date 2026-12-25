@@ -5,12 +5,13 @@ A Rust reader and writer for Mimir Model (`.mim`) files, written from the
 same bytes as the Go reference package in the repository root, and is tested
 against the same corpus in [`testdata`](../testdata).
 
-> **Status: step 4 of the port.** The container (preamble, index, sections,
+> **Status: step 5 of the port.** The container (preamble, index, sections,
 > tensors, hashes), the dtype table, the metadata section, the dequantizers
 > for every dtype, the graph section, the training section, LoRA adapters,
-> the kernels of the 33 primitives, and the interpreter with the standard
-> library's composites are done. Tokenizers, importers and exporters follow,
-> one pull request each. Signing and remote loading are not ported yet.
+> the kernels of the 33 primitives, the interpreter with the standard
+> library's composites, the tokenizers and `mim-inspect` are done. Importers
+> and exporters follow, one pull request each. Signing, checking a signature
+> and remote loading are not ported yet.
 
 ```rust
 use mim::{DType, File, Writer};
@@ -28,6 +29,8 @@ mim::kernels::eval(mim::Opcode::ADD, [], &[a, b], &mut sum)?; // one primitive
 let program = mim::interp::Program::load(&f)?; // the graph, ready to run
 let mut session = program.session()?;         // its variables, such as a KV cache
 let logits = session.run(&[("tokens", tokens)])?.at(0); // allocates once per size
+let tok = mim::Tokenizer::new(&f.metadata()?)?; // SentencePiece or byte-level BPE
+tok.encode("Once upon a time", true, &mut encoder, &mut ids)?;
 let step = f.training()?.and_then(|t| t.counter("step")); // to resume training
 f.verify_hashes()?;                           // on request: reads every byte
 
@@ -36,13 +39,17 @@ w.add_tensor("w", DType::F32, &[2, 3], &data)?;
 w.write_file("out.mim")?;                     // temporary file, fsync, rename
 ```
 
+`cargo run --release --bin mim-inspect -- -graph -meta model.mim` prints what a
+file holds, as the Go tool does. It does not read the weights unless
+`-verify` asks for their hashes.
+
 ## Rules the crate holds itself to
 
 | rule | how it is checked |
 | --- | --- |
-| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
-| Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, `dequantize`, a kernel writing to a tensor the caller holds, or running any of the PyTorch test models again at a size the session has run. |
-| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with the ones `ref/digest_test.go` checks in Go. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. |
+| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
+| Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, `dequantize`, a kernel writing to a tensor the caller holds, or running any of the PyTorch test models again at a size the session has run, or encoding and decoding text with an `Encoder` and buffers that have grown once. |
+| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with the ones `ref/digest_test.go` checks in Go. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. `tests/tokenizer.rs` checks the ids llama.cpp gives for the GGUF test models, and digests of 11,000 random texts under 11 vocabularies with the ones `tokenizer/digest_test.go` checks in Go; `tests/inspect.rs` does so for the output of `mim-inspect`. |
 | No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; the interpreter bounds the iterations of a loop and the memory of a session, and `run_until` stops a run, also inside a long step, at a deadline or when a flag is set; there is no I/O wait in the crate beyond reading or writing a local file. |
 | No data race | No shared mutable state. `File` is a `Copy` view of immutable bytes, so it is `Send` and `Sync`; `verify_hashes` and `dequantize_par` use scoped threads over disjoint slices. A `Program` is shared by threads, each with a `Session` of its own; the plans it keeps are behind a `Mutex`. |
 
@@ -129,3 +136,16 @@ code:
 
 Go allocates 35 to 1,892 times a run on its fast paths, and Rust not at all.
 Fast paths for Rust are a later step.
+
+`cargo bench --bench tokenizer` and `go test -bench Tokenize -run xxx
+./tokenizer` encode 21 KB of English prose with the small vocabularies of two
+test models, and decode it again:
+
+| operation | Go | Rust | |
+| --- | ---: | ---: | --- |
+| SentencePiece, encode | 2.90 ms, 39 allocs | 0.111 ms, 0 allocs | 26× faster |
+| SentencePiece, decode | 2.16 ms, 33845 allocs | 0.084 ms, 0 allocs | 26× faster |
+| byte-level BPE, encode | 0.448 ms, 8 allocs | 0.157 ms, 0 allocs | 2.9× faster |
+| byte-level BPE, decode | 0.648 ms, 17689 allocs | 0.083 ms, 0 allocs | 7.8× faster |
+
+Both remember the tokens of words they have seen, Go for byte-level BPE only.

@@ -51,3 +51,7 @@ harness = false
 [[bench]]
 name = "interp"
 harness = false
+
+[[bench]]
+name = "tokenizer"
+harness = false
