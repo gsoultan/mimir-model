@@ -559,10 +559,16 @@ func (t *onnxTensor) f32Bytes() ([]byte, error) {
 	return f32Data(v), nil
 }
 
+// f32Data encodes values as F32. Every NaN is the same one: which bits a
+// computed NaN has depends on the CPU.
 func f32Data(v []float64) []byte {
 	b := make([]byte, 4*len(v))
 	for i, x := range v {
-		binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(float32(x)))
+		bits := math.Float32bits(float32(x))
+		if x != x {
+			bits = 0x7fc00000
+		}
+		binary.LittleEndian.PutUint32(b[4*i:], bits)
 	}
 	return b
 }

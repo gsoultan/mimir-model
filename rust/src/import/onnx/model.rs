@@ -334,6 +334,12 @@ impl<'a> Tensor<'a> {
     }
 }
 
+/// Values as F32. Every NaN is the same one, as in Go: which bits a computed
+/// NaN has depends on the CPU.
 pub(super) fn f32_bytes(v: &[f64]) -> Vec<u8> {
-    v.iter().flat_map(|x| (*x as f32).to_le_bytes()).collect()
+    let bits = |x: &f64| match x.is_nan() {
+        true => 0x7fc0_0000,
+        false => (*x as f32).to_bits(),
+    };
+    v.iter().flat_map(|x| bits(x).to_le_bytes()).collect()
 }
