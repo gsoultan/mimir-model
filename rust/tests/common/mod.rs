@@ -37,6 +37,27 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+pub fn base64(s: &str) -> Vec<u8> {
+    let six = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("{c}"),
+    };
+    let (mut acc, mut bits, mut out) = (0u32, 0, vec![]);
+    for c in s.bytes().filter(|c| *c != b'=') {
+        acc = acc << 6 | u32::from(six(c));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
 /// A JSON value. Numbers keep their text so u64 and i64 survive exactly.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
@@ -58,6 +79,12 @@ impl Json {
         p.ws();
         assert_eq!(p.i, p.b.len(), "trailing JSON");
         v
+    }
+    pub fn opt(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
     }
     pub fn get(&self, key: &str) -> &Json {
         match self {
