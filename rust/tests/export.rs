@@ -13,7 +13,7 @@ mod common;
 use common::graphs::{named, Build};
 use common::{base64, hex, Json};
 use mim::export::{gguf, onnx, write_file, Format};
-use mim::import::parse;
+use mim::import::{build_llama, parse, LlamaOptions};
 use mim::{Code, DType, File, Opcode, Sha256, Tensor, Writer};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/");
@@ -55,11 +55,24 @@ fn writes_what_go_writes() {
     for line in want.lines() {
         let (name, want) = line.rsplit_once(": gguf ").unwrap();
         let bytes = files.remove(name).unwrap_or_else(|| {
-            let b = std::fs::read(format!("{ROOT}{name}")).unwrap();
-            match name.ends_with(".gguf") {
-                true => parse(&b).unwrap().to_vec(true).unwrap(),
-                false => b,
+            let (path, graph) = match name.strip_suffix(" with a graph") {
+                Some(path) => (path, true),
+                None => (name, false),
+            };
+            let b = std::fs::read(format!("{ROOT}{path}")).unwrap();
+            if !path.ends_with(".gguf") {
+                return b;
             }
+            let mut source = parse(&b).unwrap();
+            if graph {
+                let options = LlamaOptions {
+                    context: 32,
+                    slots: 2,
+                    ..Default::default()
+                };
+                build_llama(&mut source, &options).unwrap();
+            }
+            source.to_vec(true).unwrap()
         });
         let got = digests(&File::parse(&bytes).unwrap());
         if got != format!("gguf {want}") {
@@ -71,20 +84,31 @@ fn writes_what_go_writes() {
 }
 
 /// A GGUF file that is imported and exported again keeps its tensors and
-/// metadata, byte for byte where the order was the same.
+/// metadata, byte for byte where the order was the same. So it does if a
+/// graph was built in between, which can then be built again.
 #[test]
 fn gguf_comes_back() {
     for arch in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3"] {
         let b = std::fs::read(format!("{ROOT}{arch}/tiny-q4km.gguf")).unwrap();
         let first = parse(&b).unwrap();
-        let mim = first.to_vec(true).unwrap();
-        let mut again = vec![];
-        gguf(&File::parse(&mim).unwrap(), &mut again).unwrap();
-        let second = parse(&again).unwrap();
-        assert_eq!(first.metadata, second.metadata, "{arch}");
-        assert_eq!(first.tensors.len(), second.tensors.len());
-        for t in &first.tensors {
-            assert!(second.tensors.contains(t), "{arch}: {}", t.name);
+        for graph in [false, true] {
+            let mut source = parse(&b).unwrap();
+            if graph {
+                build_llama(&mut source, &LlamaOptions::default()).unwrap();
+            }
+            let mim = source.to_vec(true).unwrap();
+            let mut again = vec![];
+            gguf(&File::parse(&mim).unwrap(), &mut again).unwrap();
+            let mut second = parse(&again).unwrap();
+            assert_eq!(first.metadata, second.metadata, "{arch}");
+            // The graph of a Phi 3 model takes its fused weights apart.
+            if !(graph && arch == "phi3") {
+                assert_eq!(first.tensors.len(), second.tensors.len(), "{arch}");
+                for t in &first.tensors {
+                    assert!(second.tensors.contains(t), "{arch}: {}", t.name);
+                }
+            }
+            build_llama(&mut second, &LlamaOptions::default()).unwrap();
         }
     }
 }

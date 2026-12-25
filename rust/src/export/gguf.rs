@@ -40,6 +40,10 @@ const ALIGNMENT: u64 = 32;
 /// that ends it.
 const MAX_NAME: usize = 63;
 
+/// Starts the names of the metadata and constants the importer adds for its
+/// graph alone.
+const GRAPH: &str = "mim.";
+
 fn padding(n: u64) -> usize {
     (n.wrapping_neg() % ALIGNMENT) as usize
 }
@@ -143,7 +147,9 @@ impl Header {
 
     fn metadata(&mut self, md: &MetadataView<'_>) {
         // What the importer added stays behind, and the alignment is ours.
-        let kept = |k: &str| !k.starts_with("import.") && k != "general.alignment";
+        let kept = |k: &str| {
+            !k.starts_with("import.") && !k.starts_with(GRAPH) && k != "general.alignment"
+        };
         self.u64(md.iter().filter(|(k, _)| kept(k)).count() as u64);
         for (k, v) in md.iter().filter(|(k, _)| kept(k)) {
             self.str(k);
@@ -158,15 +164,17 @@ impl Header {
 /// Integers that fit 32 bits are written as such, and floats as f32: that is
 /// how llama.cpp reads its keys. The keys the importer added (`import.*`)
 /// and `general.alignment` are left out, as is the graph, which GGUF has no
-/// place for. A tensor of a dtype that ggml has no type for, such as u8 or
+/// place for, and the keys and constants that serve only the graph
+/// (`mim.*`): llama.cpp refuses a file with a tensor it does not know. A tensor of a dtype that ggml has no type for, such as u8 or
 /// bool, is a `no-form` error.
 pub fn gguf(file: &File<'_>, mut w: impl Write) -> Result<u64> {
     let mut h = Header(b"GGUF".to_vec());
     h.u32(3);
-    h.u64(file.num_tensors() as u64);
+    let tensors = || file.tensors().filter(|t| !t.name.starts_with(GRAPH));
+    h.u64(tensors().count() as u64);
     h.metadata(&file.metadata()?);
     let mut offset = 0;
-    for t in file.tensors() {
+    for t in tensors() {
         let Some(ggml) = ggml_type(t.dtype) else {
             bail!(
                 NoForm,
@@ -198,7 +206,7 @@ pub fn gguf(file: &File<'_>, mut w: impl Write) -> Result<u64> {
     let start = h.0.len() as u64;
     w.write_all(&h.0)?;
     w.write_all(pad(start))?;
-    for t in file.tensors() {
+    for t in tensors() {
         w.write_all(file.tensor_data(&t))?;
         w.write_all(pad(t.length))?;
     }
