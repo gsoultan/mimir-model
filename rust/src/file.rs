@@ -104,6 +104,9 @@ pub struct TensorInfo<'a> {
     pub length: u64,
 }
 
+/// Sections of this size are worth a thread to hash them.
+const OWN_THREAD: u64 = 4 << 20;
+
 const ROW: usize = TENSOR_ENTRY_SIZE as usize;
 /// One 96-byte tensor entry. Its length is in the type, so reads at
 /// constant offsets compile to plain loads.
@@ -627,7 +630,6 @@ impl<'a> File<'a> {
     /// or more are hashed side by side on their own threads; smaller ones
     /// are not worth a thread and are hashed on the caller's.
     pub fn verify_hashes(&self) -> Result<()> {
-        const OWN_THREAD: u64 = 4 << 20;
         let bad = |s: &Section| {
             s.hash_alg == HashAlg::SHA256 && Sha256::digest(self.section_bytes(s)) != s.hash
         };
@@ -660,6 +662,39 @@ impl<'a> File<'a> {
             Some(s) => bail!(HashMismatch, "{} section", s.kind),
             None => Ok(()),
         }
+    }
+}
+
+impl File<'_> {
+    /// The SHA-256 of every section, in table order, whatever hash the file
+    /// stores. The weights are hashed beside the others on a thread.
+    pub(crate) fn section_hashes(&self) -> Vec<[u8; 32]> {
+        let hash = |s: &Section| Sha256::digest(self.section_bytes(s));
+        std::thread::scope(|scope| {
+            let weights = self.section(SectionKind::WEIGHTS);
+            let large = weights.filter(|w| w.length >= OWN_THREAD);
+            let hashing = large.and_then(|w| {
+                let t = std::thread::Builder::new();
+                t.spawn_scoped(scope, move || hash(&w)).ok()
+            });
+            let mut hashes: Vec<_> = self
+                .sections()
+                .iter()
+                .map(
+                    |s| match hashing.is_some() && s.kind == SectionKind::WEIGHTS {
+                        true => [0; 32],
+                        false => hash(&s),
+                    },
+                )
+                .collect();
+            if let Some(done) = hashing.and_then(|t| t.join().ok()) {
+                let at = self.sections().iter();
+                let at = at.zip(&mut hashes);
+                at.filter(|(s, _)| s.kind == SectionKind::WEIGHTS)
+                    .for_each(|(_, h)| *h = done);
+            }
+            hashes
+        })
     }
 }
 

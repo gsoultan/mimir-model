@@ -18,6 +18,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -238,3 +239,20 @@ func TestBadSignatureSection(t *testing.T) {
 func sha256Sum(b []byte) [32]byte { return sha256.Sum256(b) }
 
 func b64(k ed25519.PublicKey) string { return base64.StdEncoding.EncodeToString(k) }
+
+// TestSignedMessage pins the message that testdata/signed.mim's signature is
+// of; rust/tests/sign.rs checks that it reads the same one.
+func TestSignedMessage(t *testing.T) {
+	f, err := Open(filepath.Join("testdata", "signed.mim"))
+	must(t, err)
+	defer f.Close()
+	sig, err := f.VerifySignature()
+	must(t, err)
+	digest, err := f.manifest()
+	must(t, err)
+	got := sha256Sum(signedMessage(digest, sig.Signer, sig.Time))
+	want := "0a16e2404f9ad0dfa7d662da7e31618ea9cd8d7e5a44860132a33b12bbfff6d4"
+	if hex.EncodeToString(got[:]) != want {
+		t.Errorf("message digest %x, want %s", got, want)
+	}
+}

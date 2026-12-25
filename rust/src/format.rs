@@ -14,6 +14,8 @@ pub const BYTE_ORDER_MARK: u32 = 0x0A0B_0C0D;
 pub const FORMAT_MAJOR: u16 = 0;
 /// Container minor version the writer writes (unsigned files).
 pub const FORMAT_MINOR: u16 = 2;
+/// Container minor version the writer writes for signed files.
+pub const FORMAT_MINOR_SIGNED: u16 = 3;
 
 /// Size of the preamble.
 pub const PREAMBLE_SIZE: u64 = 64;

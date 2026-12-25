@@ -10,8 +10,20 @@ readme = "README.md"
 keywords = ["machine-learning", "model", "file-format", "mim"]
 categories = ["encoding", "science"]
 
+[features]
+# Nothing is on by default, so that the crate has no dependencies.
+default = []
+# Making and checking Ed25519 signatures, and `mim-sign`.
+sign = ["dep:ed25519-dalek"]
+
 [dependencies]
-# None, by design: the format is meant to be cheap to implement.
+# None unless a feature asks for one, by design: the format is meant to be
+# cheap to implement. Cryptography is the exception that is not.
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"], optional = true }
+
+[[bin]]
+name = "mim-sign"
+required-features = ["sign"]
 
 [dev-dependencies]
 # None. The tests carry their own small JSON reader.
@@ -35,6 +47,9 @@ unimplemented = "deny"
 indexing_slicing = "deny"
 # A matter of style, new in 1.101: `as_chunks` for `chunks_exact`.
 chunks_exact_to_as_chunks = "allow"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [[bench]]
 name = "container"
