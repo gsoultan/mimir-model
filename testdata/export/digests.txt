@@ -138,8 +138,14 @@ tokenizer/llama.mim: gguf 9984 9d9fc22b6200440e0b6dfc74f3e34a4a3db847904707b5642
 tokenizer/qwen2.mim: gguf 8576 89686ba692d078e4e7873cc34b8c83841663efa5156d6a15f4e043d0f592b796, onnx error
 import/tiny.gguf: gguf 1120 2f6cddaf30e7ad5a01006eeab7cc3974313154e8457c7842edef6d5a75b6dbee, onnx error
 llama/tiny-q4km.gguf: gguf 640704 e284c57fb2538cd128202022d66fe220c108d0d537b6064bcf07521c42552533, onnx error
+llama/tiny-q4km.gguf with a graph: gguf 640704 e284c57fb2538cd128202022d66fe220c108d0d537b6064bcf07521c42552533, onnx error
 qwen2/tiny-q4km.gguf: gguf 631296 09c39b82e40835678485ea8c86767be1d6e67bfe84bdf35dcad006dc152b53b5, onnx error
+qwen2/tiny-q4km.gguf with a graph: gguf 631296 09c39b82e40835678485ea8c86767be1d6e67bfe84bdf35dcad006dc152b53b5, onnx error
 qwen3/tiny-q4km.gguf: gguf 783328 fd4089fe373e6bad9a7cf8dd8f8230e934c7843adb083a8b664380b69898b78d, onnx error
+qwen3/tiny-q4km.gguf with a graph: gguf 783328 fd4089fe373e6bad9a7cf8dd8f8230e934c7843adb083a8b664380b69898b78d, onnx error
 gemma2/tiny-q4km.gguf: gguf 812032 bc3145a4f5f4be9d83c748ceaccd0e1e701944c4d252999382ed09118d6a430c, onnx error
+gemma2/tiny-q4km.gguf with a graph: gguf 812032 bc3145a4f5f4be9d83c748ceaccd0e1e701944c4d252999382ed09118d6a430c, onnx error
 gemma3/tiny-q4km.gguf: gguf 1960672 a6382f823a1c6d1210e91573af080e1fcc1c999d576bf426b36c0e8705f5cca2, onnx error
+gemma3/tiny-q4km.gguf with a graph: gguf 1960672 a6382f823a1c6d1210e91573af080e1fcc1c999d576bf426b36c0e8705f5cca2, onnx error
 phi3/tiny-q4km.gguf: gguf 652352 90d342804c1477b488837d097f5f822d6a29a937ddc3a7606ee65e6df9b03520, onnx error
+phi3/tiny-q4km.gguf with a graph: gguf 652544 b82b47bda28bcb625cffee4cc8f7acb36ce92f4dfe73a2a50b031c31de1df5a2, onnx error

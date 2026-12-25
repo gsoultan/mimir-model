@@ -449,6 +449,13 @@ func TestExportDigests(t *testing.T) {
 			t.Fatal(err)
 		}
 		add(arch+"/"+name, toMim(t, src), nil)
+		if arch == "import" {
+			continue
+		}
+		if _, err := importer.BuildLlama(src, importer.LlamaOptions{Context: 32, Slots: 2}); err != nil {
+			t.Fatal(err)
+		}
+		add(arch+"/"+name+" with a graph", toMim(t, src), nil)
 	}
 
 	path = filepath.Join(root, "export", "digests.txt")
