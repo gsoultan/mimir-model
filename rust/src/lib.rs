@@ -34,6 +34,7 @@ pub mod adapter;
 mod bytes;
 mod dtype;
 mod error;
+pub mod export;
 mod file;
 mod float;
 mod format;

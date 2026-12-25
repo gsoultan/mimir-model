@@ -19,6 +19,16 @@ import (
 	mim "github.com/gsoultan/mimir-model"
 )
 
+// callInputs holds the composites with an ONNX form and the fewest and most
+// inputs of each.
+var callInputs = map[string][2]int{
+	"matmul": {2, 2}, "linear": {2, 3}, "dequant_matmul": {2, 3}, "conv2d": {2, 3},
+	"softmax": {1, 1}, "log_softmax": {1, 1}, "exp": {1, 1}, "log": {1, 1}, "cos": {1, 1},
+	"sigmoid": {1, 1}, "tanh": {1, 1}, "erf": {1, 1}, "rsqrt": {1, 1}, "silu": {1, 1},
+	"gelu_erf": {1, 1}, "gelu_tanh": {1, 1}, "swiglu": {2, 2}, "geglu": {2, 2},
+	"rms_norm": {1, 2}, "layer_norm": {2, 3}, "embedding": {2, 2},
+}
+
 // call writes a composite call: a model-local composite is inlined, a
 // standard-library one becomes the operators that compute it.
 func (e *onnxExporter) call(s *scope, op *mim.Op, input func(int) (string, error), depth int) error {
@@ -39,6 +49,11 @@ func (e *onnxExporter) call(s *scope, op *mim.Op, input func(int) (string, error
 	ov := e.g.Values[outID]
 	out := func() []string { return []string{e.name(s, outID)} }
 	n := len(op.Inputs)
+	if a, ok := callInputs[name]; !ok || version != 1 {
+		return fmt.Errorf("composite %s.v%d has no ONNX form here", name, version)
+	} else if n < a[0] || n > a[1] {
+		return fmt.Errorf("composite %s.v1 takes %d to %d inputs, not %d", name, a[0], a[1], n)
+	}
 	// Weights that need decoding are named by the cases that read them.
 	switch name {
 	case "dequant_matmul", "embedding":
@@ -58,12 +73,9 @@ func (e *onnxExporter) call(s *scope, op *mim.Op, input func(int) (string, error
 		}
 		return name
 	}
-	if version != 1 {
-		return fmt.Errorf("composite %s.v%d has no ONNX form here", name, version)
-	}
 	switch name {
 	case "matmul", "softmax", "log_softmax", "exp", "log", "cos", "rsqrt", "sigmoid", "tanh",
-		"erf", "silu", "gelu_erf", "gelu_tanh", "swiglu", "geglu", "rms_norm", "layer_norm", "linear", "conv2d":
+		"erf", "silu", "gelu_erf", "gelu_tanh", "swiglu", "geglu", "rms_norm", "layer_norm", "linear", "conv2d", "dequant_matmul":
 		if !isFloat(dt) && name != "matmul" {
 			return fmt.Errorf("composite %s.v1 on %s", name, dt)
 		}
@@ -176,8 +188,6 @@ func (e *onnxExporter) call(s *scope, op *mim.Op, input func(int) (string, error
 			return err
 		}
 		e.node("Gather", []string{table, ids}, out(), aInt("axis", 0))
-	default:
-		return fmt.Errorf("composite %s.v%d has no ONNX form here", name, version)
 	}
 	return nil
 }

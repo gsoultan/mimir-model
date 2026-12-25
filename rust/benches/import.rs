@@ -1,5 +1,6 @@
-//! Times converting files to `.mim` in memory, section hashes included. The
-//! Go side is `go test -bench Import -run xxx ./importer`.
+//! Times converting files to `.mim` in memory, section hashes included, and
+//! back. The Go side is `go test -bench 'Import|Export' -run xxx ./importer
+//! ./export`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -61,4 +62,18 @@ fn main() {
     });
     let cnn = read("onnx/tiny-cnn.onnx");
     both("cnn", || parse_onnx(black_box(cnn)).unwrap());
+
+    let model = parse(llama).unwrap().to_vec(true).unwrap();
+    let model = mim::File::parse(&model).unwrap();
+    time("llama/to gguf", || {
+        let mut out = Vec::new();
+        mim::export::gguf(black_box(&model), &mut out).unwrap();
+        black_box(out);
+    });
+    let model = mim::File::parse(read("onnx/tiny-cnn.mim")).unwrap();
+    time("cnn/to onnx", || {
+        let mut out = Vec::new();
+        mim::export::onnx(black_box(&model), &mut out).unwrap();
+        black_box(out);
+    });
 }

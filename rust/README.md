@@ -10,9 +10,10 @@ against the same corpus in [`testdata`](../testdata).
 > for every dtype, the graph section, the training section, LoRA adapters,
 > the kernels of the 33 primitives, the interpreter with the standard
 > library's composites, the tokenizers, `mim-inspect`, and the importers of
-> GGUF, safetensors, Hugging Face checkpoints and ONNX with `mim-import` are
-> done. Exporters follow, then fast paths and `mim-run`. Signing, checking a
-> signature and remote loading are not ported yet.
+> GGUF, safetensors, Hugging Face checkpoints and ONNX with `mim-import`, and
+> the exporters to GGUF and ONNX with `mim-export` are done. Fast paths and
+> `mim-run` follow. Signing, checking a signature and remote loading are not
+> ported yet.
 
 ```rust
 use mim::{DType, File, Writer};
@@ -51,13 +52,18 @@ or a Hugging Face checkpoint of the Llama, Qwen 2 and 3, Gemma 2 and 3 and
 Phi 3 families. The Go tool maps its inputs; this one reads them, so it needs
 memory for the whole model.
 
+`cargo run --release --bin mim-export -- -o model.gguf model.mim` writes GGUF,
+or ONNX with `-o model.onnx`; `mim::export` does it from code, to any
+`io::Write`, without copying the weights. It checks the hashes of the input,
+but not a signature, and says so.
+
 ## Rules the crate holds itself to
 
 | rule | how it is checked |
 | --- | --- |
-| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 34,000 damaged models and checkpoints; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
+| No panic, no crash | `unsafe` is denied everywhere except one small module, `src/sha256_hw.rs`, which calls the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) after a runtime check and touches memory only through fixed-size array references; its output is tested against the FIPS vectors and against the portable code. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 34,000 damaged models and checkpoints, and `tests/export.rs` exports 25,600 damaged files; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
 | Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, `dequantize`, a kernel writing to a tensor the caller holds, or running any of the PyTorch test models again at a size the session has run, or encoding and decoding text with an `Encoder` and buffers that have grown once. |
-| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with the ones `ref/digest_test.go` checks in Go. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. `tests/tokenizer.rs` checks the ids llama.cpp gives for the GGUF test models, and digests of 11,000 random texts under 11 vocabularies with the ones `tokenizer/digest_test.go` checks in Go; `tests/inspect.rs` does so for the output of `mim-inspect`. `tests/import.rs` converts 8,000 damaged GGUF and safetensors files, 60 language models, 48 Hugging Face checkpoints and 115 ONNX models, plain and damaged, to the bytes the Go importers write (`importer/digest_test.go`) or refuses them as Go does; runs the ONNX ones within 1e-5 of ONNX Runtime; and runs a language model of each family, prompt and continuation, within 2e-5 of the float64 oracle that llama.cpp was compared with. |
+| Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with the ones `ref/digest_test.go` checks in Go. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. `tests/tokenizer.rs` checks the ids llama.cpp gives for the GGUF test models, and digests of 11,000 random texts under 11 vocabularies with the ones `tokenizer/digest_test.go` checks in Go; `tests/inspect.rs` does so for the output of `mim-inspect`. `tests/import.rs` converts 8,000 damaged GGUF and safetensors files, 60 language models, 48 Hugging Face checkpoints and 115 ONNX models, plain and damaged, to the bytes the Go importers write (`importer/digest_test.go`) or refuses them as Go does; runs the ONNX ones within 1e-5 of ONNX Runtime; and runs a language model of each family, prompt and continuation, within 2e-5 of the float64 oracle that llama.cpp was compared with. `tests/export.rs` exports 145 files as GGUF and as ONNX to the bytes the Go exporters write (`export/digest_test.go`), whose ONNX models run in ONNX Runtime within 1e-6 of the reference kernels. |
 | No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; the interpreter bounds the iterations of a loop and the memory of a session, and `run_until` stops a run, also inside a long step, at a deadline or when a flag is set; there is no I/O wait in the crate beyond reading or writing a local file. |
 | No data race | No shared mutable state. `File` is a `Copy` view of immutable bytes, so it is `Send` and `Sync`; `verify_hashes` and `dequantize_par` use scoped threads over disjoint slices. A `Program` is shared by threads, each with a `Session` of its own; the plans it keeps are behind a `Mutex`. |
 
@@ -159,13 +165,17 @@ test models, and decode it again:
 Both remember the tokens of words they have seen, Go for byte-level BPE only.
 
 `cargo bench --bench import` and `go test -bench Import -run xxx ./importer`
-convert the small test models in memory, section hashes included:
+convert the small test models in memory, section hashes included; the last two
+rows go the other way (`go test -bench Export -run xxx ./export`):
 
 | model | Go | Rust | |
 | --- | ---: | ---: | --- |
 | Llama, GGUF with a graph (641 KB) | 1.65 ms, 1397 allocs | 0.59 ms | 2.8× faster |
 | Whisper, Hugging Face (188 KB) | 0.80 ms, 2329 allocs | 0.23 ms | 3.4× faster |
 | CNN, ONNX (8 KB) | 0.63 ms, 2596 allocs | 0.26 ms | 2.3× faster |
+| Llama, to GGUF | 0.83 ms, 2092 allocs | 0.032 ms | 26× faster |
+| CNN, to ONNX | 0.71 ms, 7970 allocs | 0.33 ms | 2.2× faster |
 
-For the first two, hashing the output takes about half of Rust's time. Importing is the one part
-of the crate that allocates as it goes: a conversion runs once.
+For the first two, hashing the output takes about half of Rust's time. Importing and
+exporting are the one part of the crate that allocates as it goes: a conversion
+runs once.

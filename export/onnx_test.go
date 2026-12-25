@@ -24,10 +24,10 @@ import (
 	mim "github.com/gsoultan/mimir-model"
 )
 
-// runONNX runs model with ONNX Runtime on the inputs of expected and checks
-// the outputs, skipping the test when Python, NumPy or ONNX Runtime is
+// runONNX runs models with ONNX Runtime and checks their outputs: files are
+// pairs of a model and its expected.json. It skips the test when Python, NumPy or ONNX Runtime is
 // missing.
-func runONNX(t *testing.T, model, expected string) {
+func runONNX(t *testing.T, files ...string) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -38,7 +38,7 @@ func runONNX(t *testing.T, model, expected string) {
 	if out, err := exec.Command(py, "-I", "-c", "import numpy, onnxruntime").CombinedOutput(); err != nil {
 		t.Skipf("ONNX Runtime is not available: %s", bytes.TrimSpace(out))
 	}
-	out, err := exec.Command(py, "-I", "testdata/run_onnx.py", model, expected).CombinedOutput()
+	out, err := exec.Command(py, append([]string{"-I", "testdata/run_onnx.py"}, files...)...).CombinedOutput()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 3 {
 		t.Skipf("ONNX Runtime is not installed: %s", out)
