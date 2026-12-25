@@ -21,6 +21,8 @@ categories = ["encoding", "science"]
 # vector instructions) and the allocation-counting test opt in.
 unsafe_code = "deny"
 missing_docs = "warn"
+# For the name of a lint below that older versions of clippy do not have.
+unknown_lints = "allow"
 
 [lints.clippy]
 # No panics in library code: fallible paths return `Result`.
@@ -31,6 +33,8 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+# A matter of style, new in 1.101: `as_chunks` for `chunks_exact`.
+chunks_exact_to_as_chunks = "allow"
 
 [[bench]]
 name = "container"
