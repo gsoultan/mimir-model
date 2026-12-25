@@ -1,10 +1,11 @@
 //! The standard library (spec/stdlib.md): each composite as the steps of
 //! its canonical body.
 
-use super::plan::{Builder, PlanAttr, Work, T};
+use super::plan::{Builder, PlanAttr, Turns, Work, T};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Opcode};
 use crate::kernels::composite::{sortable, Conv};
+use crate::kernels::transformer::{self, Gate};
 use crate::tensor::Dims;
 use crate::{math, DType};
 use std::f64::consts::{FRAC_PI_2, LOG2_E, PI};
@@ -358,8 +359,9 @@ impl Builder<'_, '_> {
     }
 
     /// `linear.v1` with x, and w if it is no float, in the computation
-    /// dtype.
-    fn linear(&mut self, x: T, w: T, bias: Option<T>) -> Result<T> {
+    /// dtype. Given `block`, a fast path may round blocks of x that long to
+    /// 8 bits.
+    fn linear(&mut self, x: T, w: T, bias: Option<T>, block: Option<usize>) -> Result<T> {
         let r = x.rank();
         let (n, k) = (w.dim(0), w.dim(1));
         if r < 2 || w.rank() != 2 || x.dim(r - 1) != k {
@@ -372,7 +374,11 @@ impl Builder<'_, '_> {
         }
         let mut y = if x.dtype == DType::F32 {
             let shape = with_axis(&x.shape, r - 1, n);
-            self.step(Work::Linear, &[x, w], x.dtype, &shape)?
+            let work = match self.prog.fast {
+                true => Work::LinearFast(block),
+                false => Work::Linear,
+            };
+            self.step(work, &[x, w], x.dtype, &shape)?
         } else {
             let w = self.permute(w, &[1, 0])?;
             let w = self.reshape(w, &after_ones(r - 2, &[k, n])?)?;
@@ -539,17 +545,15 @@ impl Builder<'_, '_> {
                 one(self.linear_v1(inputs))
             }
             ("dequant_matmul" | "dequant_matmul_a8", 1) | ("dequant_matmul_a8", 2) => {
-                if version == 2 {
-                    a.only(&["block"])?;
-                    let block = a.int("block", 32)?;
-                    if block != 32 && block != 256 {
-                        bail!(InvalidOp, "block must be 32 or 256, got {block}");
-                    }
-                } else {
-                    a.only(&[])?;
-                }
+                a.only(if version == 2 { &["block"] } else { &[] })?;
+                let block = match a.int("block", 32)? {
+                    32 => 32,
+                    256 => 256,
+                    other => bail!(InvalidOp, "block must be 32 or 256, got {other}"),
+                };
+                let block = (name == "dequant_matmul_a8").then_some(block);
                 arity(inputs, outputs, 2..=3, 1)?;
-                one(self.dequant_matmul(inputs))
+                one(self.dequant_matmul(inputs, block))
             }
             ("conv2d", 1) => {
                 a.only(&["strides", "dilations", "pads", "groups"])?;
@@ -646,12 +650,12 @@ impl Builder<'_, '_> {
         if x.dtype != w.dtype {
             bail!(InvalidOp, "x is {} and w {}", x.describe(), w.describe());
         }
-        self.linear_cast(x, w, inputs.get(2))
+        self.linear_cast(x, w, inputs.get(2), None)
     }
 
     /// `linear.v1` with the casts of section 1.4; w may have another dtype,
     /// which decodes to f32.
-    fn linear_cast(&mut self, x: T, w: T, bias: Option<&T>) -> Result<T> {
+    fn linear_cast(&mut self, x: T, w: T, bias: Option<&T>, block: Option<usize>) -> Result<T> {
         let cd = compute(x.dtype);
         let bias = match bias {
             Some(b) => {
@@ -661,11 +665,11 @@ impl Builder<'_, '_> {
             None => None,
         };
         let y = self.cast(x, cd)?;
-        let y = self.linear(y, w, bias)?;
+        let y = self.linear(y, w, bias, block)?;
         self.cast(y, x.dtype)
     }
 
-    fn dequant_matmul(&mut self, inputs: &[T]) -> Result<T> {
+    fn dequant_matmul(&mut self, inputs: &[T], block: Option<usize>) -> Result<T> {
         let (Some(&x), Some(&w)) = (inputs.first(), inputs.get(1)) else {
             bail!(InvalidOp, "takes x and w");
         };
@@ -684,7 +688,7 @@ impl Builder<'_, '_> {
                 w.dtype.name()
             );
         }
-        self.linear_cast(x, w, inputs.get(2))
+        self.linear_cast(x, w, inputs.get(2), block)
     }
 
     fn conv2d(&mut self, a: &Attrs<'_>, inputs: &[T]) -> Result<T> {
@@ -766,6 +770,16 @@ impl Builder<'_, '_> {
                 up.describe()
             );
         }
+        let quick = match (name, a.get("approximate")) {
+            ("swiglu", _) => Some(Gate::Silu),
+            (_, Some(AttrValue::String("tanh"))) => Some(Gate::GeluTanh),
+            _ => None,
+        };
+        if let (Some(quick), true) = (quick, self.prog.fast) {
+            if x.dtype == DType::F32 && *x.shape == *up.shape {
+                return self.step(Work::Gated(quick), &[*x, *up], x.dtype, &x.shape);
+            }
+        }
         let cd = compute(x.dtype);
         let y = self.cast(*x, cd)?;
         let y = gate(self, y)?;
@@ -803,6 +817,14 @@ impl Builder<'_, '_> {
         let ax = a.axis(-1, x0.rank())?;
         let epsilon = a.float("epsilon", 1e-6)?;
         let axes: Vec<usize> = (ax..x0.rank()).collect();
+        if self.prog.fast && x0.dtype == DType::F32 {
+            let tail = x0.shape.get(ax..).unwrap_or(&[]);
+            let n = tail.iter().product();
+            if let Some(s) = inputs.get(1) {
+                expect("the scale", s, x0.dtype, tail)?;
+            }
+            return self.step(Work::RmsNorm { n, epsilon }, inputs, x0.dtype, &x0.shape);
+        }
         let cd = compute(x0.dtype);
         let x = self.cast(x0, cd)?;
         let ms = self.mul(x, x)?;
@@ -992,26 +1014,38 @@ impl Builder<'_, '_> {
         let interleaved = a.flag("interleaved", false)?;
         let cd = compute(x0.dtype);
         let x = self.cast(x0, cd)?;
-        let table = [1, 1, 1, h];
-        let f = match inputs.get(2) {
-            Some(factors) => {
-                float_input(factors)?;
-                expect("freq_factors", factors, factors.dtype, &[h])?;
-                self.step(Work::DivideFreqs(freqs), &[*factors], cd, &table)?
-            }
+        let quick = self.prog.fast && x0.dtype == DType::F32;
+        let made = (self.turns.iter()).find(|t| {
+            let same = t.block == self.block && t.positions == pos.st;
+            quick && inputs.len() == 2 && same && t.freqs == freqs && t.scale == scale
+        });
+        let [c, s] = match made {
+            Some(t) => t.made,
             None => {
-                let bytes: Vec<u8> = freqs.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let f = self.constant(DType::F64, &table, &bytes)?;
-                self.cast(f, cd)?
+                let made = self.turns(pos, &freqs, scale, inputs.get(2), cd)?;
+                if quick && inputs.len() == 2 {
+                    self.turns.push(Turns {
+                        block: self.block,
+                        positions: pos.st,
+                        freqs,
+                        scale,
+                        made,
+                    });
+                }
+                made
             }
         };
-        let p = self.cast(pos, cd)?;
-        let p = self.reshape(p, &[rows, 1, t, 1])?;
-        let angle = self.mul(p, f)?;
-        let c = self.cos(angle)?;
-        let c = self.scale(c, scale)?;
-        let s = self.un(Opcode::SIN, angle)?;
-        let s = self.scale(s, scale)?;
+        if quick {
+            let rope = transformer::Rope {
+                heads,
+                steps: t,
+                d,
+                pairs: h,
+                interleaved,
+                each: rows != 1,
+            };
+            return self.step(Work::Rope(rope), &[x, c, s], cd, &x.shape);
+        }
         let xr = if r < d { self.slice(x, 3, 0, r)? } else { x };
         let (x1, x2) = if interleaved {
             let pairs = self.reshape(xr, &[batch, heads, t, h, 2])?;
@@ -1038,6 +1072,39 @@ impl Builder<'_, '_> {
             y = self.concat(y, rest, 3)?;
         }
         self.cast(y, x0.dtype)
+    }
+
+    /// The cos and sin, times `scale`, of the angles of `rope`: a row of
+    /// one for each frequency for each position.
+    fn turns(
+        &mut self,
+        pos: T,
+        freqs: &[f64],
+        scale: f64,
+        factors: Option<&T>,
+        cd: DType,
+    ) -> Result<[T; 2]> {
+        let (rows, t, h) = (pos.dim(0), pos.dim(1), freqs.len());
+        let table = [1, 1, 1, h];
+        let f = match factors {
+            Some(factors) => {
+                float_input(factors)?;
+                expect("freq_factors", factors, factors.dtype, &[h])?;
+                self.step(Work::DivideFreqs(freqs.to_vec()), &[*factors], cd, &table)?
+            }
+            None => {
+                let bytes: Vec<u8> = freqs.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let f = self.constant(DType::F64, &table, &bytes)?;
+                self.cast(f, cd)?
+            }
+        };
+        let p = self.cast(pos, cd)?;
+        let p = self.reshape(p, &[rows, 1, t, 1])?;
+        let angle = self.mul(p, f)?;
+        let c = self.cos(angle)?;
+        let c = self.scale(c, scale)?;
+        let s = self.un(Opcode::SIN, angle)?;
+        Ok([c, self.scale(s, scale)?])
     }
 
     fn attention(&mut self, v2: bool, a: &Attrs<'_>, inputs: &[T]) -> Result<T> {
@@ -1077,7 +1144,45 @@ impl Builder<'_, '_> {
         }
         let scale = a.float("scale", 1.0 / (d as f64).sqrt())?;
         let softcap = a.float("softcap", 0.0)?;
+        let causal = a.flag("causal", false)?;
+        if let Some(m) = inputs.get(3) {
+            let fits = |(&n, want): (&usize, usize)| n == 1 || n == want;
+            let want = [batch, hq, tq, tk];
+            if m.rank() != 4
+                || !(m.dtype == DType::BOOL || is_float(m.dtype))
+                || !m.shape.iter().zip(want).all(fits)
+            {
+                bail!(
+                    InvalidOp,
+                    "the mask is {}, which does not broadcast to {want:?}",
+                    m.describe()
+                );
+            }
+        }
         let cd = compute(q0.dtype);
+        if self.prog.fast && q0.dtype == DType::F32 {
+            let attention = transformer::Attention {
+                scale: scale as f32,
+                causal,
+                softcap: softcap as f32,
+                heads: hq,
+                kv_heads: heads,
+                queries: tq,
+                keys: tk,
+                d,
+                dv,
+            };
+            let mut all = vec![q0];
+            for t in [k0, v0] {
+                let is = transformer::is_cell(t.dtype);
+                all.push(if is { t } else { self.cast(t, cd)? });
+            }
+            if let Some(&m) = inputs.get(3) {
+                let is = matches!(m.dtype, DType::BOOL | DType::F32);
+                all.push(if is { m } else { self.cast(m, cd)? });
+            }
+            return self.step(Work::Attention(attention), &all, cd, &[batch, hq, tq, dv]);
+        }
         let (q, k, v) = (self.cast(q0, cd)?, self.cast(k0, cd)?, self.cast(v0, cd)?);
         // Each key and value head serves a group of query heads.
         let kt = self.permute(k, &[0, 1, 3, 2])?;
@@ -1092,27 +1197,14 @@ impl Builder<'_, '_> {
             s = self.mul(y, cap)?;
         }
         if let Some(m) = inputs.get(3) {
-            let fits = |(&n, want): (&usize, usize)| n == 1 || n == want;
-            let want = [batch, hq, tq, tk];
-            let bool_mask = m.dtype == DType::BOOL;
-            if m.rank() != 4
-                || !(bool_mask || is_float(m.dtype))
-                || !m.shape.iter().zip(want).all(fits)
-            {
-                bail!(
-                    InvalidOp,
-                    "the mask is {}, which does not broadcast to {want:?}",
-                    m.describe()
-                );
-            }
-            let m = if bool_mask {
+            let m = if m.dtype == DType::BOOL {
                 self.choose(*m, 0.0, f64::NEG_INFINITY, s)?
             } else {
                 self.cast(*m, cd)?
             };
             s = self.add(s, m)?;
         }
-        if a.flag("causal", false)? {
+        if causal {
             let m = self.step(Work::Causal, &[], DType::BOOL, &[1, 1, tq, tk])?;
             let m = self.choose(m, 0.0, f64::NEG_INFINITY, s)?;
             s = self.add(s, m)?;

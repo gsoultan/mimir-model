@@ -60,7 +60,8 @@ mod stdlib;
 
 use crate::error::{bail, Result};
 use crate::graph::{Graph, Value, ValueKind};
-use crate::kernels::{composite, eval};
+use crate::kernels::{composite, eval, renew, transformer, unrenew};
+use crate::simd::Level;
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::{DType, File};
 use plan::{Place, Plan, Step, Work, T};
@@ -118,6 +119,9 @@ pub struct Program<'a> {
     composites: HashMap<(&'a str, u32), u32>,
     max_iterations: usize,
     max_bytes: usize,
+    /// Whether fast paths are on, and the vectors they use.
+    fast: bool,
+    level: Level,
     plans: Mutex<Vec<Arc<Plan>>>,
 }
 
@@ -172,6 +176,8 @@ impl<'a> Program<'a> {
             composites,
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_bytes: DEFAULT_MAX_BYTES,
+            fast: false,
+            level: Level::detect(),
             plans: Mutex::new(Vec::new()),
         })
     }
@@ -189,6 +195,19 @@ impl<'a> Program<'a> {
     /// inputs of a run are not counted.
     pub fn max_bytes(mut self, n: usize) -> Self {
         self.max_bytes = n;
+        self
+    }
+
+    /// Whether composites may be computed by fast paths: directly in f32,
+    /// with vector instructions where the CPU has them, to within the
+    /// tolerances of the standard library (spec/stdlib.md section 1.3).
+    /// `dequant_matmul_a8` then rounds its activations to 8 bits, as its
+    /// tolerance allows. Off by default: every result is then exactly that
+    /// of the composite's canonical body. Either way the results are the
+    /// same bits on every CPU.
+    pub fn fast_paths(mut self, on: bool) -> Self {
+        self.fast = on;
+        self.plans = Mutex::new(Vec::new());
         self
     }
 
@@ -426,13 +445,16 @@ impl<'p, 'a> Session<'p, 'a> {
             plan: &plan,
             inputs,
             order: &self.order,
-            vars: &self.vars,
+            vars: &mut self.vars,
+            renewed: 0,
             bufs: &mut self.bufs,
             scratch: &mut self.scratch,
             until,
         };
         let done = run.steps(&plan.steps);
-        if done.is_ok() {
+        if done.is_err() {
+            run.undo();
+        } else {
             // Each new value has a buffer of its own, of the variable's
             // size, so they are exchanged; nothing here can fail.
             for (var, t) in &plan.updates {
@@ -574,14 +596,16 @@ struct Run<'r, 'a> {
     plan: &'r Plan,
     inputs: &'r [(&'r str, TensorRef<'r>)],
     order: &'r [usize],
-    vars: &'r [Vec<u8>],
+    vars: &'r mut [Vec<u8>],
+    /// How many variables have been changed in place.
+    renewed: usize,
     bufs: &'r mut Vec<Vec<u8>>,
     scratch: &'r mut composite::Scratch,
     until: &'r Until<'r>,
 }
 
 /// The most inputs a step has.
-const MAX_INPUTS: usize = 3;
+const MAX_INPUTS: usize = 4;
 
 const EMPTY: TensorRef<'static> = TensorRef {
     dtype: DType::BOOL,
@@ -628,10 +652,66 @@ impl Run<'_, '_> {
                     let test = s.inputs.first().is_some_and(|t| self.test(t));
                     self.steps(if test { &b.then } else { &b.other })?;
                 }
+                Work::Renew { var, axis } => self.renew(s, *var, *axis),
                 _ => self.compute(s)?,
             }
         }
         Ok(())
+    }
+
+    /// Changes a variable in place.
+    fn renew(&mut self, s: &Step, var: usize, axis: usize) {
+        let ([data, ind, upd], [undo]) = (s.inputs.as_slice(), s.outputs.as_slice()) else {
+            return;
+        };
+        let (at, len) = self.buffer(undo);
+        let take = |v: Option<&mut Vec<u8>>| v.map(std::mem::take).unwrap_or_default();
+        let mut buf = take(self.bufs.get_mut(at));
+        let mut value = take(self.vars.get_mut(var));
+        renew(
+            &mut TensorMut {
+                dtype: data.dtype,
+                shape: &data.shape,
+                data: &mut value,
+            },
+            &self.tensor(ind),
+            self.tensor(upd).data,
+            axis,
+            buf.get_mut(..len).unwrap_or(&mut []),
+        );
+        if let Some(v) = self.vars.get_mut(var) {
+            *v = value;
+        }
+        if let Some(b) = self.bufs.get_mut(at) {
+            *b = buf;
+        }
+        self.renewed += 1;
+    }
+
+    /// Gives the variables changed in place their old values back.
+    fn undo(&mut self) {
+        let plan = self.plan;
+        for s in &plan.steps {
+            if self.renewed == 0 {
+                break;
+            }
+            let (Work::Renew { var, axis }, [data, ind, _], [undo]) =
+                (&s.work, s.inputs.as_slice(), s.outputs.as_slice())
+            else {
+                continue;
+            };
+            self.renewed -= 1;
+            let (at, len) = self.buffer(undo);
+            let undo = self.bufs.get(at).and_then(|b| b.get(..len));
+            if let (Some(undo), Some(value)) = (undo, self.vars.get_mut(*var)) {
+                let mut data = TensorMut {
+                    dtype: data.dtype,
+                    shape: &data.shape,
+                    data: value,
+                };
+                unrenew(&mut data, (ind.dtype, &ind.shape), *axis, undo);
+            }
+        }
     }
 
     fn test(&self, t: &T) -> bool {
@@ -710,8 +790,9 @@ impl Run<'_, '_> {
         for (slot, t) in inputs.iter_mut().zip(&s.inputs) {
             *slot = self.tensor(t);
         }
-        let [x, y, _] = &inputs;
+        let [x, y, z, _] = &inputs;
         let tick = &|| self.until.check();
+        let level = self.prog.level;
         match &s.work {
             Work::Prim(op, attrs) => {
                 // A primitive with more inputs than any has is rejected.
@@ -730,6 +811,26 @@ impl Run<'_, '_> {
             }
             Work::Matmul => composite::matmul(x, y, out, tick),
             Work::Linear => composite::linear(x, y, out, scratch, tick),
+            Work::LinearFast(block) => {
+                composite::linear_fast(x, y, *block, level, out, scratch, tick)
+            }
+            Work::Attention(a) => {
+                let mask = inputs.get(3).filter(|_| s.inputs.len() == 4);
+                transformer::attention(a, [x, y, z], mask, level, out, &mut scratch.floats, tick)
+            }
+            Work::Gated(gate) => {
+                transformer::gated(*gate, x.data, y.data, level, out.data);
+                Ok(())
+            }
+            Work::RmsNorm { n, epsilon } => {
+                let scale = (s.inputs.len() == 2).then_some(y.data);
+                transformer::rms_norm(x.data, *n, *epsilon, scale, level, out.data);
+                Ok(())
+            }
+            Work::Rope(r) => {
+                transformer::rope(r, x.data, [y.data, z.data], level, out.data);
+                Ok(())
+            }
             Work::DecodeRows => composite::decode_rows(x, y, out),
             Work::Conv(c) => composite::conv2d(c, x, y, out, tick),
             Work::Cumsum {
@@ -752,7 +853,7 @@ impl Run<'_, '_> {
                 Ok(())
             }
             Work::DivideFreqs(freqs) => composite::divide_freqs(freqs, x, out),
-            Work::While(_) | Work::If(_) => Ok(()),
+            Work::While(_) | Work::If(_) | Work::Renew { .. } => Ok(()),
         }
     }
 }

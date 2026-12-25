@@ -363,7 +363,15 @@ fn imported_language_models_match_the_oracle() {
         let (prompt, greedy) = (ids("prompt_ids"), ids("greedy"));
         let prompt_logits = f32s(&base64(want.get("prompt_logits").str()));
         let vocab = want.get("vocab").u64() as usize;
-        for (a8, f16_cache) in [(false, false), (true, false), (true, true)] {
+        // How much further than llama.cpp from the oracle 8-bit activations
+        // may be, as for Go's.
+        let slack = match arch {
+            "qwen3" | "gemma3" => 1.2,
+            "phi3" => 1.3,
+            _ => 1.0,
+        };
+        let ways = [(false, false), (true, false), (true, true)];
+        for ((a8, f16_cache), fast) in ways.iter().flat_map(|w| [(*w, false), (*w, true)]) {
             let o = LlamaOptions {
                 context: 64,
                 a8,
@@ -374,7 +382,7 @@ fn imported_language_models_match_the_oracle() {
             build_llama(&mut s, &o).unwrap();
             let bytes = s.to_vec(true).unwrap();
             let file = File::parse(&bytes).unwrap();
-            let program = Program::load(&file).unwrap();
+            let program = Program::load(&file).unwrap().fast_paths(fast);
             let mut session = program.session().unwrap();
             let mut pos = 0;
             let mut forward = |ids: &[i32]| -> Vec<f32> {
@@ -399,19 +407,24 @@ fn imported_language_models_match_the_oracle() {
             };
             let largest = |v: &[f32]| v.iter().fold(0.0, |m: f64, v| m.max(f64::from(v.abs())));
             // A cache in f16 rounds what it holds, as llama.cpp's does.
-            let bound = |v: &[f32]| match f16_cache {
-                false => 2e-5 * largest(v),
-                true => 1.1 * llama_cpp,
+            let bound = |v: &[f32]| match (f16_cache, a8 && fast) {
+                (false, false) => 2e-5 * largest(v),
+                (true, false) => 1.1 * llama_cpp,
+                (false, true) => slack * llama_cpp,
+                (true, true) => 1.1 * slack * llama_cpp,
             };
             let all = forward(&prompt);
             let d = differ(&all, &prompt_logits);
-            assert!(d <= bound(&prompt_logits), "{arch} {o:?}: prompt {d}");
+            assert!(
+                d <= bound(&prompt_logits),
+                "{arch} {o:?} {fast}: prompt {d}"
+            );
             let mut logits = all[all.len() - vocab..].to_vec();
             for (i, &id) in greedy.iter().enumerate() {
                 let oracle = f32s(&base64(want.get("greedy_logits").arr()[i].str()));
                 let d = differ(&logits, &oracle);
-                assert!(d <= bound(&oracle), "{arch} {o:?}: step {i}: {d}");
-                if !f16_cache {
+                assert!(d <= bound(&oracle), "{arch} {o:?} {fast}: step {i}: {d}");
+                if !f16_cache && !(a8 && fast) {
                     let best = (0..vocab).max_by(|&a, &b| logits[a].total_cmp(&logits[b]));
                     assert_eq!(best, Some(id as usize), "{arch} {o:?}: step {i}");
                 }

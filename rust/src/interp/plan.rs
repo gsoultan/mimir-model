@@ -6,7 +6,7 @@ use super::Program;
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Ints, Op, Opcode, Value};
 use crate::kernels::composite::Conv;
-use crate::kernels::{broadcast, eval};
+use crate::kernels::{broadcast, eval, transformer};
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::DType;
 use std::borrow::Cow;
@@ -157,10 +157,31 @@ impl PlanAttr {
 pub(super) enum Work {
     /// One of the 33 primitives.
     Prim(Opcode, Vec<PlanAttr>),
+    /// `scatter` along an axis into a variable that nothing reads any more:
+    /// changes its value where it is. The output is what [`renew`] needs to
+    /// change it back if a later step fails.
+    ///
+    /// [`renew`]: crate::kernels::renew
+    Renew {
+        var: usize,
+        axis: usize,
+    },
     /// Copies the input's bytes.
     Copy,
     Matmul,
     Linear,
+    /// The same within the composite's tolerance; with the length of
+    /// activation blocks, they may be rounded to 8 bits.
+    LinearFast(Option<usize>),
+    /// Fast paths of whole composites.
+    Attention(transformer::Attention),
+    Gated(transformer::Gate),
+    RmsNorm {
+        n: usize,
+        epsilon: f64,
+    },
+    /// Takes x, and the cos and sin of the angles.
+    Rope(transformer::Rope),
     /// Decodes the rows of a quantized table that the ids name.
     DecodeRows,
     Conv(Conv),
@@ -224,7 +245,7 @@ pub(super) struct Plan {
 
 /// Builds a plan. Methods that add an operation return its result.
 pub(super) struct Builder<'p, 'a> {
-    prog: &'p Program<'a>,
+    pub(super) prog: &'p Program<'a>,
     sym: &'p [Option<usize>],
     /// The tensor each value of the graph has at this point of the walk.
     vals: Vec<Option<T>>,
@@ -232,10 +253,22 @@ pub(super) struct Builder<'p, 'a> {
     consts: Vec<u8>,
     /// The steps of the block being built, and its number.
     steps: Vec<Step>,
-    block: usize,
+    pub(super) block: usize,
     blocks: usize,
     /// How many more ops and steps the plan may take.
     left: usize,
+    /// The cos and sin that `rope` fast paths of a block have computed.
+    pub(super) turns: Vec<Turns>,
+}
+
+/// The cos and sin of the angles of some positions, to be used again.
+#[derive(Debug)]
+pub(super) struct Turns {
+    pub(super) block: usize,
+    pub(super) positions: StorageId,
+    pub(super) freqs: Vec<f64>,
+    pub(super) scale: f64,
+    pub(super) made: [T; 2],
 }
 
 pub(super) fn build(prog: &Program<'_>, sym: &[Option<usize>]) -> Result<Plan> {
@@ -251,6 +284,7 @@ pub(super) fn build(prog: &Program<'_>, sym: &[Option<usize>]) -> Result<Plan> {
         block: 1,
         blocks: 1,
         left: ops.saturating_mul(64).saturating_add(SPARE_STEPS),
+        turns: Vec::new(),
     };
     let Some(main) = g.main() else {
         bail!(BadGraph, "no main graph");
@@ -301,6 +335,7 @@ pub(super) fn build(prog: &Program<'_>, sym: &[Option<usize>]) -> Result<Plan> {
         updates.push((var, t));
     }
 
+    b.renew(&mut updates)?;
     let steps = std::mem::take(&mut b.steps);
     let mut places = Assign {
         storages: &mut b.storages,
@@ -401,6 +436,56 @@ impl Builder<'_, '_> {
             dtype,
             shape: Dims::new(shape)?,
         })
+    }
+
+    /// Finds the variables whose new value is the old one with some slices
+    /// replaced, as a cache's is, and which nothing reads afterwards. They
+    /// are changed in place rather than copied, and leave `updates`.
+    fn renew(&mut self, updates: &mut Vec<(usize, T)>) -> Result<()> {
+        let mut steps = std::mem::take(&mut self.steps);
+        let (mut made, mut last) = (HashMap::new(), HashMap::new());
+        for (i, s) in steps.iter().enumerate() {
+            s.outputs.iter().for_each(|t| {
+                made.insert(t.st, i);
+            });
+            visit(s, &mut |st| {
+                last.insert(st, i);
+            });
+        }
+        let mut copied = Vec::with_capacity(updates.len());
+        for (var, new) in updates.drain(..) {
+            let at = made.get(&new.st).copied();
+            let step = at.and_then(|i| steps.get_mut(i));
+            let Some((step, axis)) = step.and_then(|s| {
+                let axis = slices(s)?;
+                Some((s, axis))
+            }) else {
+                copied.push((var, new));
+                continue;
+            };
+            let old = |t: &T| self.storages.get(t.st).map(|s| s.place) == Some(Place::Var(var));
+            let first = step.inputs.first().filter(|t| old(t));
+            let ok = first.is_some_and(|t| last.get(&t.st).copied() == at);
+            if !ok || step.inputs.iter().skip(1).any(old) {
+                copied.push((var, new));
+                continue;
+            }
+            let bytes = step.inputs.iter().skip(1).try_fold(0usize, |n, t| {
+                n.checked_add(tensor_size(t.dtype, &t.shape).ok()?)
+            });
+            let undo = self.fresh(DType::U8, &[bytes.unwrap_or(usize::MAX)])?;
+            if let Some(s) = self.storages.get_mut(undo.st) {
+                s.keep = true;
+            }
+            if let Some(s) = self.storages.get_mut(new.st) {
+                s.place = Place::Var(var);
+            }
+            step.work = Work::Renew { var, axis };
+            step.outputs = vec![undo];
+        }
+        *updates = copied;
+        self.steps = steps;
+        Ok(())
     }
 
     /// Whether a step of the plan computes the tensor.
@@ -820,6 +905,36 @@ struct Assign<'s> {
     bufs: Vec<BufSpec>,
     /// Buffers nothing is using, by size.
     free: BTreeSet<(usize, usize)>,
+}
+
+/// The axis of a `scatter` that is sure to succeed; `None` for other steps.
+fn slices(s: &Step) -> Option<usize> {
+    let (Work::Prim(Opcode::SCATTER, attrs), [data, ind, upd], [out]) =
+        (&s.work, s.inputs.as_slice(), s.outputs.as_slice())
+    else {
+        return None;
+    };
+    let [axis] = attrs.as_slice() else {
+        return None;
+    };
+    let Attr {
+        key: "axis",
+        value: AttrValue::Int(axis),
+    } = axis.attr()
+    else {
+        return None;
+    };
+    let axis = usize::try_from(axis).ok().filter(|a| *a < data.rank())?;
+    let (before, after) = (data.shape.get(..axis)?, data.shape.get(axis + 1..)?);
+    let ok = matches!(ind.dtype, DType::I32 | DType::I64)
+        && upd.dtype == data.dtype
+        && upd
+            .shape
+            .iter()
+            .eq(before.iter().chain(&*ind.shape).chain(after))
+        && out.dtype == data.dtype
+        && *out.shape == *data.shape;
+    ok.then_some(axis)
 }
 
 /// Calls `f` with every storage a step names, those of the steps inside it

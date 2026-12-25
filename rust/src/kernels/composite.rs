@@ -9,9 +9,11 @@
 //! sum is rounded once.
 
 use super::elementwise::{with_float, with_int};
+use super::fast;
 use super::movement;
 use super::walk::{broadcast_strides, run, run_mut, Bf16, Elem, Float, Walk, F16};
 use crate::error::{bail, Result};
+use crate::simd::Level;
 use crate::tensor::{TensorMut, TensorRef};
 use crate::DType;
 
@@ -24,12 +26,13 @@ pub(crate) type Tick<'t> = &'t dyn Fn() -> Result<()>;
 /// Working memory of the kernels, kept from run to run.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
-    floats: Vec<f32>,
+    pub(crate) floats: Vec<f32>,
     keys: Vec<(u64, usize)>,
+    acts: fast::Acts,
 }
 
 /// `v` as `n` elements, grown if need be.
-fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<&mut [T]> {
+pub(super) fn sized<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<&mut [T]> {
     if v.len() < n {
         if v.try_reserve_exact(n - v.len()).is_err() {
             bail!(OverBudget, "cannot allocate {n} elements of working memory");
@@ -168,6 +171,72 @@ pub(crate) fn linear(
             let y = run_mut(y, 4, first, width).chunks_exact_mut(4);
             for (y, s) in y.zip(acc) {
                 (s as f32).put(y);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rows of weights multiplied between two looks at the clock.
+const PIECE: usize = 32;
+
+/// As [`linear`], within the tolerance of `linear.v1` or, given the length
+/// of activation blocks, of `dequant_matmul_a8`.
+pub(crate) fn linear_fast(
+    x: &TensorRef<'_>,
+    w: &TensorRef<'_>,
+    block: Option<usize>,
+    level: Level,
+    out: &mut TensorMut<'_>,
+    scratch: &mut Scratch,
+    tick: Tick<'_>,
+) -> Result<()> {
+    let (_, n, k) = matrix(w.shape)?;
+    if out.data.is_empty() || k == 0 {
+        out.data.fill(0);
+        return Ok(());
+    }
+    let (elems, row_bytes) = (x.data.len() / 4, w.data.len() / n);
+    let rows = elems / k;
+    let Some(size) = PIECE
+        .checked_mul(rows)
+        .and_then(|n| n.checked_add(k)?.checked_add(elems))
+    else {
+        bail!(Overflow, "linear: {rows} rows");
+    };
+    let (row, rest) = sized(&mut scratch.floats, size)?.split_at_mut(k);
+    let (xs, tile) = rest.split_at_mut(elems);
+    fast::load(x.data, xs);
+    let acts = match block.filter(|_| fast::has_bytes(w.dtype)) {
+        Some(block) => {
+            scratch.acts.set(level, xs, k, block)?;
+            Some(&scratch.acts)
+        }
+        None => None,
+    };
+    for first in (0..n).step_by(PIECE) {
+        tick()?;
+        let width = PIECE.min(n - first);
+        let p = fast::Product {
+            dtype: w.dtype,
+            k,
+            row_bytes,
+            w: w.data.get(first * row_bytes..).unwrap_or(&[]),
+            x: xs,
+            acts,
+        };
+        let Some(tile) = tile.get_mut(..width * rows) else {
+            break;
+        };
+        level.run(fast::Multiply {
+            p: &p,
+            row,
+            y: tile,
+        });
+        for (i, y) in out.data.chunks_exact_mut(n * 4).enumerate() {
+            let y = run_mut(y, 4, first, width).chunks_exact_mut(4);
+            for (y, s) in y.zip(tile.iter().skip(i).step_by(rows)) {
+                s.put(y);
             }
         }
     }

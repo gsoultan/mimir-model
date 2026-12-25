@@ -88,7 +88,8 @@ fn plain<const N: usize>(src: &[u8], dst: &mut [f32], f: impl Fn([u8; N]) -> f32
 }
 
 /// Decodes `src` into `dst`; [`check`] has made sure they fit.
-fn decode(dt: DType, src: &[u8], dst: &mut [f32]) {
+#[inline(always)]
+pub(crate) fn decode(dt: DType, src: &[u8], dst: &mut [f32]) {
     match dt {
         DType::F32 => plain(src, dst, f32::from_le_bytes),
         DType::F16 => plain(src, dst, |c| f16_to_f32(u16::from_le_bytes(c))),
@@ -169,6 +170,23 @@ fn scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
             (at(j + 4) >> 4) | ((at(j) >> 6) << 4),
         )
     }
+}
+
+/// The scales and minimums of the sub-blocks of a q4_k block.
+#[inline(always)]
+pub(crate) fn scales_k4(q: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
+    let [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3] = *q;
+    let (a, b, c) = (
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u32::from_le_bytes([b0, b1, b2, b3]),
+        u32::from_le_bytes([c0, c1, c2, c3]),
+    );
+    // Four at a time, each in a byte.
+    let low = 0x3F3F_3F3F;
+    let sc = u64::from(a & low) | u64::from((c & 0x0F0F_0F0F) | ((a >> 2) & 0x3030_3030)) << 32;
+    let min =
+        u64::from(b & low) | u64::from(((c >> 4) & 0x0F0F_0F0F) | ((b >> 2) & 0x3030_3030)) << 32;
+    (sc.to_le_bytes(), min.to_le_bytes())
 }
 
 /// q4_k: f16 `d`; f16 `dmin`; u8 `scales[12]`; u8 `qs[128]`. Eight

@@ -10,8 +10,10 @@
 mod cast;
 pub(crate) mod composite;
 mod elementwise;
+pub(crate) mod fast;
 mod movement;
 mod reduce;
+pub(crate) mod transformer;
 mod walk;
 
 use crate::error::{bail, Result};
@@ -571,6 +573,42 @@ fn gather_scatter(
     }
     declared(op, data.dtype, data.shape, out)?;
     out.data.copy_from_slice(data.data);
-    movement::scatter(data, ind, upd.data, axis, out.data);
+    movement::scatter(data.dtype, data.shape, ind, upd.data, axis, out.data);
     Ok(())
+}
+
+/// Replaces slices of `data` along `axis`, as `scatter` does, where it is,
+/// and saves in `undo`, as long as `ind` and `upd` together, what
+/// [`unrenew`] needs to change it back. The shapes must have been checked.
+pub(crate) fn renew(
+    data: &mut TensorMut<'_>,
+    ind: &TensorRef<'_>,
+    upd: &[u8],
+    axis: usize,
+    undo: &mut [u8],
+) {
+    let (at, old) = undo.split_at_mut(ind.data.len().min(undo.len()));
+    at.copy_from_slice(ind.data);
+    let before = TensorRef {
+        dtype: data.dtype,
+        shape: data.shape,
+        data: data.data,
+    };
+    movement::gather(&before, ind, axis, old);
+    movement::scatter(data.dtype, data.shape, ind, upd, axis, data.data);
+}
+
+/// Takes back a [`renew`]: `ind` is the type of its indices.
+pub(crate) fn unrenew(data: &mut TensorMut<'_>, ind: (DType, &[usize]), axis: usize, undo: &[u8]) {
+    let size = ind
+        .1
+        .iter()
+        .fold(movement::elem_size(ind.0), |a, n| a.wrapping_mul(*n));
+    let (at, old) = undo.split_at(size.min(undo.len()));
+    let ind = TensorRef {
+        dtype: ind.0,
+        shape: ind.1,
+        data: at,
+    };
+    movement::scatter(data.dtype, data.shape, &ind, old, axis, data.data);
 }

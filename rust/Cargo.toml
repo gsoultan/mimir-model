@@ -17,8 +17,8 @@ categories = ["encoding", "science"]
 # None. The tests carry their own small JSON reader.
 
 [lints.rust]
-# Denied everywhere; src/sha256_hw.rs (CPU SHA instructions) and the
-# allocation-counting test opt in.
+# Denied everywhere; src/sha256_hw.rs and src/simd.rs (the CPU's SHA and
+# vector instructions) and the allocation-counting test opt in.
 unsafe_code = "deny"
 missing_docs = "warn"
 
