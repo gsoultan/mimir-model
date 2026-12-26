@@ -2,18 +2,19 @@
 //! graph, such as one written by `mim-import -graph`:
 //!
 //! ```text
-//! mim-run -m tinyllama.mim -p "Once upon a time" [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref]
+//! mim-run -m tinyllama.mim -p "Once upon a time" [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir]
 //! ```
 //!
 //! The prompt is run through the graph in one step, then each new token in
 //! one of its own. The most likely token is chosen, or with `-temp` one is
 //! drawn from the 40 most likely. The flags are those of the Go tool of the
-//! same name, and `-threads`. The model can also be at an `http://`,
-//! `https://` or `s3://` URL, of which only what the graph uses is fetched.
+//! same name, `-threads` and `-cache`. The model can also be at an `http://`,
+//! `https://` or `s3://` URL, of which only what the graph uses is fetched,
+//! or the whole once with `-cache`.
 
 use mim::generate::{LanguageModel, Sampler};
 use mim::interp::{Program, Until};
-use mim::remote::{is_url, Remote};
+use mim::remote::{download, is_url, Remote};
 use mim::tokenizer::Encoder;
 use mim::File;
 use std::ffi::OsString;
@@ -23,7 +24,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str =
-    "usage: mim-run -m model.mim -p prompt [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref]
+    "usage: mim-run -m model.mim -p prompt [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir]
+  -cache dir
+    \tkeep models from URLs in this directory, and use them from there
   -m string
     \tmodel file or URL (.mim with a graph)
   -n int
@@ -44,6 +47,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 struct Options {
     model: PathBuf,
+    cache: Option<PathBuf>,
     prompt: String,
     tokens: usize,
     temperature: f64,
@@ -88,6 +92,7 @@ fn main() -> ExitCode {
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let mut o = Options {
         model: PathBuf::new(),
+        cache: None,
         prompt: String::new(),
         tokens: 64,
         temperature: 0.0,
@@ -114,12 +119,16 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
                     Some(v) => return Err(format!("-ref={v}: want true or false").into()),
                 }
             }
-            "m" | "p" | "n" | "temp" | "seed" | "threads" => {
+            "m" | "cache" | "p" | "n" | "temp" | "seed" | "threads" => {
                 let Some(value) = value.or_else(|| args.next()) else {
                     return Err(format!("flag -{name} needs a value").into());
                 };
                 if name == "m" {
                     o.model = value.into();
+                    continue;
+                }
+                if name == "cache" {
+                    o.cache = Some(value.into());
                     continue;
                 }
                 let Some(text) = value.to_str() else {
@@ -151,13 +160,14 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
 /// returns how long it took.
 fn run(o: &Options) -> Result<String> {
     let start = Instant::now();
-    let bytes = match o.model.to_str().filter(|m| is_url(m)) {
-        Some(url) => {
+    let bytes = match (o.model.to_str().filter(|m| is_url(m)), &o.cache) {
+        (Some(url), Some(dir)) => mim::read(download(url, dir, &Until::default())?)?,
+        (Some(url), None) => {
             let mut remote = Remote::open(url, &Until::default())?;
             remote.fetch_graph(&Until::default())?;
             remote.into_bytes()
         }
-        None => mim::read(&o.model)?,
+        (None, _) => mim::read(&o.model)?,
     };
     let file = File::parse(&bytes)?;
     let program = Program::load(&file)?.fast_paths(!o.exact);

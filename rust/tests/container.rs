@@ -435,3 +435,19 @@ fn large_sections_are_verified_in_parallel() {
         assert_eq!(e.code(), Code::HashMismatch, "section kind {}", s.kind.0);
     }
 }
+
+/// A file that several threads read comes out as it is, whatever its length.
+#[test]
+fn large_files_are_read_whole() {
+    let path = std::env::temp_dir().join(format!("mim-read-{}", std::process::id()));
+    let mut all: Vec<u8> = (0..(48u32 << 20) + 12_345)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for n in [all.len(), 48 << 20, 32 << 20, (32 << 20) - 1, 1, 0] {
+        all.truncate(n);
+        std::fs::write(&path, &all).unwrap();
+        assert!(mim::read(&path).unwrap() == all, "{n} bytes");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(mim::read(&path).unwrap_err().code(), Code::Io);
+}
