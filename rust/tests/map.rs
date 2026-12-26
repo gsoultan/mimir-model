@@ -7,7 +7,7 @@
 )]
 
 use mim::interp::Program;
-use mim::{Code, DType, File, Writer};
+use mim::{Code, File};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -53,6 +53,7 @@ fn lengths_and_errors() {
 #[test]
 #[cfg(unix)]
 fn a_file_can_be_replaced_while_mapped() {
+    use mim::{DType, Writer};
     let path = temp("replaced");
     let write = |byte: u8, n: usize| {
         let data = vec![byte; n];
