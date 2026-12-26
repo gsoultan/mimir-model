@@ -1,20 +1,16 @@
 # mim for Rust
 
 A Rust reader and writer for Mimir Model (`.mim`) files, written from the
-[spec](../spec) with no dependencies but for one optional feature. It reads and writes the
-same bytes as the Go reference package in the repository root, and is tested
-against the same corpus in [`testdata`](../testdata).
+[spec](../spec) with no dependencies but for three optional features. It reads
+and writes the same bytes as the Go reference package in the repository root,
+and is tested against the same corpus in [`testdata`](../testdata).
 
-> **Status: step 7 of the port.** The container (preamble, index, sections,
-> tensors, hashes), the dtype table, the metadata section, the dequantizers
-> for every dtype, the graph section, the training section, LoRA adapters,
-> the kernels of the 33 primitives, the interpreter with the standard
-> library's composites, the tokenizers, `mim-inspect`, and the importers of
-> GGUF, safetensors, Hugging Face checkpoints and ONNX with `mim-import`, and
-> the exporters to GGUF and ONNX with `mim-export`, fast paths on one or
-> several cores, and `mim-run` are done. Signing and
-> checking signatures come with the `sign` feature. Remote loading is not
-> ported yet.
+It has the container (preamble, index, sections, tensors, hashes), the dtype
+table and dequantizers, the metadata, graph and training sections, LoRA
+adapters, the kernels of the 33 primitives, an interpreter with the standard
+library and with fast paths on one or several cores, the tokenizers, text
+generation, importers, exporters, signatures, reading from URLs, and the Go
+tools but for `mim-bench`, whose part `cargo bench` has.
 
 ```rust
 use mim::{DType, File, Writer};
@@ -61,8 +57,40 @@ and its signature if it is built with the `sign` feature; if not, it says so.
 `cargo run --release --bin mim-run -- -m tinyllama.mim -p "Once upon a time"`
 writes text with a language model imported with `-graph`, and says on standard
 error how fast it went. It takes the flags of the Go tool, except for its
-profiler and URLs, and `-threads` (all cores by default); with `-temp 0`, the
+profiler, and `-threads` (all cores by default); with `-temp 0`, the
 default, it writes the same text. `mim::generate` does it from code.
+
+## Files on servers
+
+With the `remote` feature, off by default, `mim-inspect` and `mim-run` take
+`http://` and `s3://bucket/key` URLs where they take a file, and with `tls`
+`https://` ones too. `mim::remote` does it from code: it asks for byte
+ranges, the index first and then only the tensors that are wanted, several at
+a time and straight into memory.
+
+```rust
+use mim::{interp::Until, remote::Remote};
+
+let until = Until::default();                 // or a deadline, or a stop flag
+let mut r = Remote::open("http://models.local/llama.mim", &until)?;
+let q = r.tensor("layers.0.attn.q.weight", &until)?; // fetches this one
+r.fetch_graph(&until)?;                       // all that the graph uses
+let program = mim::interp::Program::load(&r.file()?)?;
+```
+
+`remote` brings in [kinetio-http](https://github.com/gsoultan/kinetio-http),
+which has no dependencies but [kinetio](https://github.com/gsoultan/kinetio).
+Each request at a time is made by a thread with a kinetio runtime of its own,
+so the calls here stay blocking ones. `tls` adds `rustls`, with `aws-lc-rs`,
+and the root certificates of `webpki-roots`; building it needs a C compiler.
+`SSL_CERT_FILE` names other roots. `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`
+are followed. S3 requests are signed with the usual `AWS_` variables, and
+`AWS_ENDPOINT_URL` names another store that speaks the protocol. A
+`remote::Source` of the caller's reads from anywhere else, and needs no feature.
+
+A file that changes while it is read, a server that does not answer range
+requests, and one that sends something other than it was asked for are errors.
+Failed requests are tried again a few times.
 
 ## Signatures
 
@@ -106,10 +134,10 @@ instead of being copied, and is put back as it was if the run fails.
 
 | rule | how it is checked |
 | --- | --- |
-| No panic, no crash | `unsafe` is denied everywhere except two small modules, `src/sha256_hw.rs` for the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) and `src/simd.rs` for its vector instructions (x86 AVX2 and AVX-512). Both check at run time that the CPU has them and touch memory only through fixed-size array references; the first is tested against the FIPS vectors and the portable code, the second to give the same bits as portable code for every operation. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 34,000 damaged models and checkpoints, and `tests/export.rs` exports 25,600 damaged files; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
+| No panic, no crash | `unsafe` is denied everywhere except two small modules, `src/sha256_hw.rs` for the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) and `src/simd.rs` for its vector instructions (x86 AVX2 and AVX-512). Both check at run time that the CPU has them and touch memory only through fixed-size array references; the first is tested against the FIPS vectors and the portable code, the second to give the same bits as portable code for every operation. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (`MIM_FUZZ=300` for 720,000 of them); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 34,000 damaged models and checkpoints, `tests/export.rs` exports 25,600 damaged files, and `tests/source.rs` reads 3,000 damaged files piece by piece, and `tests/remote.rs` is lied to by servers; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. |
 | Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, `dequantize`, a kernel writing to a tensor the caller holds, or running any of the PyTorch test models or an imported language model again at a size the session has run, exactly or on the fast paths, on one thread or three, writing text a token at a time, or encoding and decoding text with an `Encoder` and buffers that have grown once. |
 | Same bytes as Go | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`; rebuilds each file with this crate's writer and requires the result to be byte-identical to what the Go writer wrote; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with the ones `quant_digest_test.go` checks in Go. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with the ones `ref/digest_test.go` checks in Go. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. `tests/tokenizer.rs` checks the ids llama.cpp gives for the GGUF test models, and digests of 11,000 random texts under 11 vocabularies with the ones `tokenizer/digest_test.go` checks in Go; `tests/inspect.rs` does so for the output of `mim-inspect`. `tests/import.rs` converts 8,000 damaged GGUF and safetensors files, 60 language models, 48 Hugging Face checkpoints and 115 ONNX models, plain and damaged, to the bytes the Go importers write (`importer/digest_test.go`) or refuses them as Go does; runs the ONNX ones within 1e-5 of ONNX Runtime; and runs a language model of each family, prompt and continuation, within 2e-5 of the float64 oracle that llama.cpp was compared with. `tests/generate.rs` writes text with each, from code and with `mim-run`, and gets the oracle's tokens. `tests/export.rs` exports 151 files as GGUF and as ONNX to the bytes the Go exporters write (`export/digest_test.go`), whose ONNX models run in ONNX Runtime within 1e-6 of the reference kernels. |
-| No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; the interpreter bounds the iterations of a loop and the memory of a session, and `run_until` stops a run, also inside a long step, at a deadline or when a flag is set; a worker thread waits only for the next step or the end of `with_threads`, and a session that finds the workers busy computes alone instead of waiting; there is no I/O wait in the crate beyond reading or writing a local file. |
+| No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; the interpreter bounds the iterations of a loop and the memory of a session, and `run_until` stops a run, also inside a long step, at a deadline or when a flag is set; a worker thread waits only for the next step or the end of `with_threads`, and a session that finds the workers busy computes alone instead of waiting. Every wait for a server has a bound, also when it sends a byte at a time, and ends early at a deadline or when a flag is set; `tests/remote.rs` reads from servers that are silent, slow, endless or gone. |
 | No data race | No shared mutable state. `File` is a `Copy` view of immutable bytes, so it is `Send` and `Sync`; `verify_hashes` and `dequantize_par` use scoped threads over disjoint slices. A `Program` is shared by threads, each with a `Session` of its own; the plans it keeps are behind a `Mutex`. The workers of `with_threads` borrow a step's memory under an `RwLock` and are written without `unsafe`, so the compiler rules races out; `tests/threads.rs` requires the same bits from 1 to 16 threads and runs several sessions on one pool at once. |
 
 ## Speed against the Go reader

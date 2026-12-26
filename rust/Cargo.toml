@@ -15,11 +15,20 @@ categories = ["encoding", "science"]
 default = []
 # Making and checking Ed25519 signatures, and `mim-sign`.
 sign = ["dep:ed25519-dalek"]
+# Reading files from http and S3 URLs, with kinetio-http.
+remote = ["dep:kinetio", "dep:kinetio-http-io"]
+# And from https ones.
+tls = ["remote", "kinetio-http-io/tls", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 # None unless a feature asks for one, by design: the format is meant to be
 # cheap to implement. Cryptography is the exception that is not.
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"], optional = true }
+kinetio = { version = "0.3", default-features = false, optional = true }
+kinetio-http-io = { version = "0.2.1", optional = true }
+# Named only to give kinetio-http the roots of webpki-roots.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [[bin]]
 name = "mim-sign"

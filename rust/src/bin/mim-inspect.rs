@@ -1,10 +1,13 @@
 //! Prints what a `.mim` file holds: its layout, tensors, metadata and
-//! graph. The output is that of the Go tool of the same name.
+//! graph. The output is that of the Go tool of the same name. Of a file at an
+//! `http://`, `https://` or `s3://` URL it only fetches what it prints.
 
 #[path = "shared/text.rs"]
 mod text;
 
 use mim::graph::{AttrValue, Graph, Run, Value};
+use mim::interp::Until;
+use mim::remote::{is_url, Remote};
 use mim::{File, HashAlg, SectionKind, ValueRef};
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
@@ -81,9 +84,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn inspect(w: &mut impl Write, path: &std::path::Path, o: &Options) -> Result<()> {
     // The weights are only read to be hashed.
-    let bytes = match o.verify {
-        true => mim::read(path)?,
-        false => mim::read_outline(path)?,
+    let bytes = match (path.to_str().filter(|p| is_url(p)), o.verify) {
+        (Some(url), verify) => {
+            let mut remote = Remote::open(url, &Until::default())?;
+            if verify {
+                remote.fetch_all(&Until::default())?;
+            }
+            remote.into_bytes()
+        }
+        (None, true) => mim::read(path)?,
+        (None, false) => mim::read_outline(path)?,
     };
     let f = File::parse(&bytes)?;
     let p = f.preamble();
