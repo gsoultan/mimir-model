@@ -612,3 +612,67 @@ fn https_checks_who_answers() {
         assert!(text(&out.stderr).contains("SSL_CERT_FILE"), "{out:?}");
     }
 }
+
+#[test]
+fn downloads_are_kept() {
+    let dir = std::env::temp_dir().join(format!("mim-kept-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let until = Until::default();
+    let file = model();
+    // The version, with quotes, the server names; it can be changed.
+    let tag = Arc::new(Mutex::new("\"1\""));
+    let (sent, now) = (file.clone(), tag.clone());
+    let s = serve(move |r, to| {
+        let (a, b) = r.range();
+        let head = format!(
+            "HTTP/1.1 206 x\r\nETag: {}\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\n\r\n",
+            now.lock().unwrap(),
+            sent.len(),
+            b + 1 - a
+        );
+        to.write_all(head.as_bytes()).is_ok() && to.write_all(&sent[a..=b]).is_ok()
+    });
+    let url = format!("{}/m.mim", s.url);
+    let requests = || std::mem::take(&mut *s.lines.lock().unwrap()).len();
+    let get = |url: &str| mim::remote::download(url, &dir, &until).unwrap();
+
+    let first = get(&url);
+    assert_eq!(std::fs::read(&first).unwrap(), file);
+    assert!(requests() > 1);
+    assert_eq!(get(&url), first);
+    assert_eq!(requests(), 1, "only the version is asked for");
+    // Another query is another file, and so is another version.
+    assert_ne!(get(&format!("{url}?v=2")), first);
+    *tag.lock().unwrap() = "\"2\"";
+    let second = get(&url);
+    assert_ne!(second, first);
+    // A copy of the wrong length is not used.
+    std::fs::write(&second, b"cut").unwrap();
+    assert_eq!(get(&url), second);
+    assert_eq!(std::fs::read(&second).unwrap(), file);
+    // A weak tag promises nothing.
+    *tag.lock().unwrap() = "W/\"2\"";
+    let weak = get(&url);
+    requests();
+    assert_eq!(get(&url), weak);
+    assert!(requests() > 1);
+
+    // Many at once, all with the whole file and none in another's way.
+    *tag.lock().unwrap() = "\"3\"";
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(std::fs::read(get(&url)).unwrap(), file));
+        }
+    });
+    let names = std::fs::read_dir(&dir).unwrap();
+    let names: Vec<_> = names.map(|e| e.unwrap().path()).collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert!(names.iter().all(|n| n.extension().unwrap() == "mim"));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // What is no model is not kept.
+    let s = serve(|r, to| r.answer(&[7; 5000], to));
+    let failed = mim::remote::download(&s.url, &dir, &until);
+    failed.unwrap_err();
+    assert!(!dir.exists());
+}

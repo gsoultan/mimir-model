@@ -138,6 +138,15 @@ impl Http {
         Ok(http)
     }
 
+    /// What tells this file from every other and from its own later
+    /// versions, if the server says enough for that: a strong `ETag`.
+    pub(super) fn identity(&self) -> Option<String> {
+        let tag = self.file.first.get()?.1.as_deref()?;
+        let url = &self.file.url;
+        tag.starts_with('"')
+            .then(|| format!("{url}\0{}\0{tag}", url.query))
+    }
+
     /// Reads a range, asking again for what is missing when that may help.
     fn ask(&self, to: &mut [u8], at: u64, check: &Check<'_>) -> Result<()> {
         let mut done = 0;
