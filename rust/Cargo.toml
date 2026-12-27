@@ -39,7 +39,8 @@ required-features = ["sign"]
 
 [lints.rust]
 # Denied everywhere; src/sha256_hw.rs and src/simd.rs (the CPU's SHA and
-# vector instructions) and the allocation-counting test opt in.
+# vector instructions), src/map.rs (mapping files into memory) and the
+# allocation-counting test opt in.
 unsafe_code = "deny"
 missing_docs = "warn"
 # For the name of a lint below that older versions of clippy do not have.

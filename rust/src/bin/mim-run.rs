@@ -2,13 +2,14 @@
 //! graph, such as one written by `mim-import -graph`:
 //!
 //! ```text
-//! mim-run -m tinyllama.mim -p "Once upon a time" [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir]
+//! mim-run -m tinyllama.mim -p "Once upon a time" [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir] [-mmap]
 //! ```
 //!
 //! The prompt is run through the graph in one step, then each new token in
 //! one of its own. The most likely token is chosen, or with `-temp` one is
 //! drawn from the 40 most likely. The flags are those of the Go tool of the
-//! same name, `-threads` and `-cache`. The model can also be at an `http://`,
+//! same name, `-threads`, `-cache` and
+//! `-mmap`. The model can also be at an `http://`,
 //! `https://` or `s3://` URL, of which only what the graph uses is fetched,
 //! or the whole once with `-cache`.
 
@@ -19,16 +20,18 @@ use mim::tokenizer::Encoder;
 use mim::File;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const USAGE: &str =
-    "usage: mim-run -m model.mim -p prompt [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir]
+    "usage: mim-run -m model.mim -p prompt [-n 64] [-temp 0] [-seed 1] [-threads 0] [-ref] [-cache dir] [-mmap]
   -cache dir
     \tkeep models from URLs in this directory, and use them from there
   -m string
     \tmodel file or URL (.mim with a graph)
+  -mmap
+    \tread the model file only as it is used; it must not change meanwhile
   -n int
     \tnumber of tokens to generate (default 64)
   -p string
@@ -54,6 +57,7 @@ struct Options {
     seed: i64,
     threads: usize,
     exact: bool,
+    map: bool,
 }
 
 fn main() -> ExitCode {
@@ -99,6 +103,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         seed: 1,
         threads: 0,
         exact: false,
+        map: false,
     };
     while let Some(arg) = args.next() {
         let text = arg.to_str().unwrap_or_default();
@@ -112,11 +117,15 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         };
         match name {
             "h" | "help" => return Ok(None),
-            "ref" => {
-                o.exact = match value.as_deref().map(|v| v.to_str().unwrap_or_default()) {
+            "ref" | "mmap" => {
+                let on = match value.as_deref().map(|v| v.to_str().unwrap_or_default()) {
                     None | Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
                     Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
-                    Some(v) => return Err(format!("-ref={v}: want true or false").into()),
+                    Some(v) => return Err(format!("-{name}={v}: want true or false").into()),
+                };
+                match name {
+                    "ref" => o.exact = on,
+                    _ => o.map = on,
                 }
             }
             "m" | "cache" | "p" | "n" | "temp" | "seed" | "threads" => {
@@ -160,16 +169,23 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
 /// returns how long it took.
 fn run(o: &Options) -> Result<String> {
     let start = Instant::now();
-    let bytes = match (o.model.to_str().filter(|m| is_url(m)), &o.cache) {
-        (Some(url), Some(dir)) => mim::read(download(url, dir, &Until::default())?)?,
+    let open = |path: &Path| match o.map {
+        true => mim::map(path).map(|m| {
+            m.prefetch();
+            (Some(m), Vec::new())
+        }),
+        false => mim::read(path).map(|r| (None, r)),
+    };
+    let (mapped, read) = match (o.model.to_str().filter(|m| is_url(m)), &o.cache) {
+        (Some(url), Some(dir)) => open(&download(url, dir, &Until::default())?)?,
         (Some(url), None) => {
             let mut remote = Remote::open(url, &Until::default())?;
             remote.fetch_graph(&Until::default())?;
-            remote.into_bytes()
+            (None, remote.into_bytes())
         }
-        (None, _) => mim::read(&o.model)?,
+        (None, _) => open(&o.model)?,
     };
-    let file = File::parse(&bytes)?;
+    let file = File::parse(mapped.as_deref().unwrap_or(&read))?;
     let program = Program::load(&file)?.fast_paths(!o.exact);
     let model = LanguageModel::with_program(&file, program)?;
     let loaded = start.elapsed();
