@@ -55,13 +55,14 @@
 //! Results are those of the canonical bodies of spec/stdlib.md on the
 //! [kernels](crate::kernels), bit for bit, and the same on every platform.
 
+mod fuse;
 mod plan;
 mod share;
 mod stdlib;
 
 use crate::error::{bail, Result};
 use crate::graph::{Graph, Value, ValueKind};
-use crate::kernels::{composite, eval, renew, transformer, unrenew};
+use crate::kernels::{composite, conv, eval, renew, transformer, unrenew};
 use crate::simd::Level;
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::{DType, File};
@@ -616,8 +617,9 @@ struct Run<'r, 'a> {
     until: &'r Until<'r>,
 }
 
-/// The most inputs a step has.
-const MAX_INPUTS: usize = 4;
+/// The most inputs a step has: a convolution's two and those of what follows
+/// it.
+const MAX_INPUTS: usize = 10;
 
 const EMPTY: TensorRef<'static> = TensorRef {
     dtype: DType::BOOL,
@@ -804,7 +806,7 @@ impl Run<'_, '_> {
         for (slot, t) in inputs.iter_mut().zip(&s.inputs) {
             *slot = self.tensor(t);
         }
-        let [x, y, z, _] = &inputs;
+        let [x, y, z, ..] = &inputs;
         let tick = &|| self.until.check();
         let level = self.prog.level;
         match &s.work {
@@ -852,6 +854,10 @@ impl Run<'_, '_> {
             }
             Work::DecodeRows => composite::decode_rows(x, y, out),
             Work::Conv(c) => composite::conv2d(c, 0, x, y, out, tick),
+            Work::FastConv(c, then) => {
+                let operands = conv::Operands::new(c, then.iter().copied(), &inputs);
+                c.run(&operands, level, &mut scratch.conv, out.data, tick)
+            }
             Work::Cumsum {
                 axis,
                 exclusive,

@@ -77,6 +77,17 @@ pub(crate) struct Attention {
     pub(crate) dv: usize,
 }
 
+impl Attention {
+    /// The f32s that [`attention`] needs.
+    pub(crate) fn room(&self) -> Result<usize> {
+        let scores = self.keys.checked_next_multiple_of(8);
+        match scores.and_then(|n| n.checked_add(self.d)?.checked_add(self.dv)) {
+            Some(n) => Ok(n),
+            None => bail!(Overflow, "attention over {} keys", self.keys),
+        }
+    }
+}
+
 /// Whether keys or values of `dt` need no conversion.
 pub(crate) fn is_cell(dt: DType) -> bool {
     matches!(dt, DType::F32 | DType::F16)
@@ -105,12 +116,7 @@ pub(crate) fn attention(
         },
         None => [0; 4],
     };
-    let Some(size) =
-        (a.keys.checked_next_multiple_of(8)).and_then(|n| n.checked_add(a.d)?.checked_add(a.dv))
-    else {
-        bail!(Overflow, "attention over {} keys", a.keys);
-    };
-    let floats = sized(floats, size)?;
+    let floats = sized(floats, a.room()?)?;
     let rows = out.data.chunks_exact_mut(a.queries * a.dv * 4);
     for (head, out) in (first..).zip(rows) {
         tick()?;

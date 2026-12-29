@@ -2,10 +2,11 @@
 //! flat list of steps with every shape worked out and every value given a
 //! place in memory.
 
-use super::Program;
+use super::{fuse, Program};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Ints, Op, Opcode, Value};
 use crate::kernels::composite::{Conv, Linear};
+use crate::kernels::conv::{Fast, With};
 use crate::kernels::{broadcast, eval, transformer};
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::DType;
@@ -27,7 +28,7 @@ const MAX_CONST_BYTES: usize = 1 << 26;
 const SPARE_STEPS: usize = 1 << 18;
 
 /// The buffer behind a tensor.
-type StorageId = usize;
+pub(super) type StorageId = usize;
 
 /// A value of a plan: a typed, shaped view of a storage.
 #[derive(Clone, Copy, Debug)]
@@ -202,6 +203,9 @@ pub(super) enum Work {
     /// Decodes the rows of a quantized table that the ids name.
     DecodeRows,
     Conv(Conv),
+    /// The fast path, and elementwise operations on its output: each takes
+    /// one of the inputs after the first two.
+    FastConv(Box<Fast>, Vec<(Opcode, With)>),
     Cumsum {
         axis: usize,
         exclusive: bool,
@@ -352,6 +356,11 @@ pub(super) fn build(prog: &Program<'_>, sym: &[Option<usize>]) -> Result<Plan> {
         updates.push((var, t));
     }
 
+    if prog.fast {
+        fuse::fuse(&mut b.steps, &|st| {
+            b.storages.get(st).is_none_or(|s| s.keep || s.dedicated)
+        });
+    }
     b.renew(&mut updates)?;
     let steps = std::mem::take(&mut b.steps);
     let mut places = Assign {
@@ -956,7 +965,7 @@ fn slices(s: &Step) -> Option<usize> {
 
 /// Calls `f` with every storage a step names, those of the steps inside it
 /// included.
-fn visit(s: &Step, f: &mut impl FnMut(StorageId)) {
+pub(super) fn visit(s: &Step, f: &mut impl FnMut(StorageId)) {
     let mut all = |ts: &[T]| ts.iter().for_each(|t| f(t.st));
     all(&s.inputs);
     all(&s.outputs);
@@ -1042,5 +1051,62 @@ impl Assign<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::File;
+
+    /// The plan of a file of testdata, with every symbolic dimension 2.
+    fn plan_of(name: &str) -> Plan {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(path.join("../testdata").join(name)).unwrap();
+        let program = Program::load(&File::parse(&bytes).unwrap()).unwrap();
+        let program = program.fast_paths(true);
+        let sym = vec![Some(2); program.graph.sym_dims().len()];
+        build(&program, &sym).unwrap()
+    }
+
+    /// Pooling as importers write it, from slices, is one step, and so is a
+    /// convolution with what follows it.
+    #[test]
+    fn pooling_is_one_step() {
+        for (name, want) in [
+            ("onnx/tiny-cnn.mim", [4, 1, 2]),
+            ("pytorch/tiny-cnn.mim", [3, 1, 2]),
+            ("pytorch/audio.mim", [2, 0, 1]),
+        ] {
+            let plan = plan_of(name);
+            let work = plan.steps.iter().map(|s| format!("{:?}", s.work));
+            let work: Vec<String> = work.filter(|w| w.starts_with("FastConv")).collect();
+            let got = ["of: Products", "of: Most", "of: Sum"]
+                .map(|of| work.iter().filter(|w| w.contains(of)).count());
+            assert_eq!(got, want, "{name}");
+            // Nothing is left of the slices of a picture.
+            let slices = plan.steps.iter().filter(|s| {
+                let picture = s.outputs.iter().all(|t| t.rank() == 4 && t.dim(3) > 1);
+                picture && matches!(s.work, Work::Prim(Opcode::SHRINK, _))
+            });
+            assert_eq!(slices.count(), 0, "{name}");
+        }
+    }
+
+    /// A value that stays to the end, such as the undo of a cache, holds no
+    /// more memory than it needs.
+    #[test]
+    fn values_that_stay_hold_what_they_need() {
+        let plan = plan_of("pytorch/tiny-llama-kv.mim");
+        let kept = plan.storages.iter().filter(|s| s.keep);
+        let sizes: Vec<_> = kept
+            .map(|s| match s.place {
+                Place::Buf(b) => (s.bytes, plan.bufs[b].len),
+                _ => (0, 0),
+            })
+            .collect();
+        assert!(sizes.len() > 4, "{sizes:?}");
+        assert!(sizes.iter().all(|(need, has)| need == has), "{sizes:?}");
     }
 }

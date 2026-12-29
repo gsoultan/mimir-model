@@ -9,6 +9,7 @@
 
 mod cast;
 pub(crate) mod composite;
+pub(crate) mod conv;
 mod elementwise;
 pub(crate) mod fast;
 mod movement;

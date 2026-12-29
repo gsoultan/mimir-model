@@ -11,7 +11,7 @@ mod common;
 
 use common::graphs::{float, int, ints, Build};
 use mim::interp::{Program, Session, Until};
-use mim::{Code, DType, File, Tensor};
+use mim::{Code, DType, File, Opcode, Tensor, ValueKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
     let w = b.input(0, "w", F, &[333, 64]);
     let m = b.input(0, "m", F, &[2, 1, 64, 70]);
     let k = b.input(0, "k", F, &[24, 4, 5, 5]);
+    let bias = b.input(0, "bias", F, &[1, 24, 1, 1]);
     let mut outs = vec![];
     let to: (DType, &[i64]) = (F, &[2, 8, 48, 333]);
     let y = b.call(0, "linear.v1", &[x, w], to, vec![]);
@@ -58,12 +59,27 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
     outs.push(norm);
     let attention = vec![int("causal", 1)];
     outs.push(b.call(0, "attention.v1", &[norm, x, gate], same, attention));
-    let conv = vec![
-        ints("strides", &[1, 2]),
-        ints("pads", &[2, 2, 2, 2]),
-        int("groups", 2),
-    ];
-    outs.push(b.call(0, "conv2d.v1", &[x, k], (F, &[2, 24, 48, 32]), conv));
+    let conv = || {
+        vec![
+            ints("strides", &[1, 2]),
+            ints("pads", &[2, 2, 2, 2]),
+            int("groups", 2),
+        ]
+    };
+    let to: (DType, &[i64]) = (F, &[2, 24, 48, 32]);
+    let y = b.call(0, "conv2d.v1", &[x, k], to, conv());
+    outs.push(y);
+    // With something after it, and pooling: the largest of two in a row.
+    let y = b.call(0, "conv2d.v1", &[norm, k], to, conv());
+    let y = b.op(0, Opcode::MUL, &[y, outs[5]], to, vec![]);
+    outs.push(b.op(0, Opcode::MAX, &[bias, y], to, vec![]));
+    let less: (DType, &[i64]) = (F, &[2, 8, 48, 332]);
+    let [one, two] = [0, 1].map(|first| {
+        let (begin, end) = ([0, 0, 0, first], [-1, -1, -1, first + 332]);
+        let attrs = vec![ints("begin", &begin), ints("end", &end)];
+        b.op(0, Opcode::SHRINK, &[outs[0]], less, attrs)
+    });
+    outs.push(b.op(0, Opcode::MAX, &[one, two], less, vec![]));
     for (i, y) in outs.iter().enumerate() {
         b.output(0, &format!("y{i}"), *y);
     }
@@ -72,6 +88,7 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
         ("w", random(&[333, 64], 2)),
         ("m", random(&[2, 1, 64, 70], 3)),
         ("k", random(&[24, 4, 5, 5], 4)),
+        ("bias", random(&[1, 24, 1, 1], 5)),
     ];
     (b, feeds)
 }
@@ -136,10 +153,24 @@ fn a_shared_run_stops_when_told_to_and_runs_again() {
     let x = b.input(0, "x", F, shape.1);
     let y = b.call(0, "matmul.v1", &[x, x], shape, vec![]);
     b.output(0, "y", y);
+    stops(&b, &[n as usize; 2], false);
+
+    let mut b = Build::new();
+    let shape = [1, 64, n / 8, 100];
+    let x = b.input(0, "x", F, &shape);
+    let w = Tensor::zeros(F, &[512, 64, 5, 5]).unwrap();
+    let w = b.stored("w", ValueKind::Weight, w);
+    let pads = vec![ints("pads", &[2, 2, 2, 2])];
+    let y = b.call(0, "conv2d.v1", &[x, w], (F, &[1, 512, n / 8, 100]), pads);
+    b.output(0, "y", y);
+    stops(&b, &shape.map(|n| n as usize), true);
+}
+
+fn stops(b: &Build, shape: &[usize], fast: bool) {
     let bytes = b.bytes();
     let file = File::parse(&bytes).unwrap();
-    let program = Program::load(&file).unwrap();
-    let x = Tensor::zeros(F, &[n as usize; 2]).unwrap();
+    let program = Program::load(&file).unwrap().fast_paths(fast);
+    let x = Tensor::zeros(F, shape).unwrap();
     let feeds = [("x", x.view())];
     program.with_threads(4, |w| {
         let mut s = w.session().unwrap();

@@ -8,6 +8,7 @@
 //! rounded to the computation dtype, summed in f64 in index order, and the
 //! sum is rounded once.
 
+use super::conv;
 use super::elementwise::{with_float, with_int};
 use super::fast;
 use super::movement;
@@ -29,6 +30,7 @@ pub(crate) struct Scratch {
     pub(crate) floats: Vec<f32>,
     keys: Vec<(u64, usize)>,
     pub(crate) acts: Activations,
+    pub(crate) conv: conv::Own,
 }
 
 /// The activations of a [`Linear`], as its fast paths take them.
@@ -241,6 +243,20 @@ impl Linear {
         }
     }
 
+    /// The f32s that [`Linear::part`] needs for `count` rows.
+    pub(crate) fn room(&self, count: usize) -> Result<usize> {
+        let (k, rows) = (self.k, self.rows);
+        let tiles = match self.tolerance {
+            Tolerance::Exact => 1 + LANES,
+            _ => 1,
+        };
+        let size = count.checked_mul(rows);
+        match size.and_then(|n| k.checked_mul(tiles)?.checked_add(n)) {
+            Some(n) => Ok(n),
+            None => bail!(Overflow, "linear: {rows} rows of {k} features"),
+        }
+    }
+
     /// The products with rows `first..first + count` of w: a row of them
     /// for each, with an element for each row of x.
     pub(crate) fn part<'f>(
@@ -254,13 +270,8 @@ impl Linear {
     ) -> Result<&'f [f32]> {
         let (k, rows) = (self.k, self.rows);
         let exact = self.tolerance == Tolerance::Exact;
-        let tiles = if exact { 1 + LANES } else { 1 };
-        let size = count.checked_mul(rows);
-        let Some((size, all)) = size.and_then(|n| Some((n, k.checked_mul(tiles)?.checked_add(n)?)))
-        else {
-            bail!(Overflow, "linear: {rows} rows of {k} features");
-        };
-        let (y, rest) = sized(floats, all)?.split_at_mut(size);
+        let floats = sized(floats, self.room(count)?)?;
+        let (y, rest) = floats.split_at_mut(count * rows);
         let (row, tile) = rest.split_at_mut(k);
         let row_bytes = w.data.len() / self.n.max(1);
         for (i, y) in y.chunks_mut((PIECE * rows).max(1)).enumerate() {
