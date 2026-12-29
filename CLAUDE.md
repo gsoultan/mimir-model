@@ -42,7 +42,7 @@ own machine, install once:
 
     uv tool install --python 3.13 serena-agent
     uv tool install 'graphifyy[sql]'
-    go install golang.org/x/tools/gopls@latest
+    rustup component add rust-analyzer
 
 Without them the hooks do nothing, and uvx fetches Serena when the MCP
 server first starts.
