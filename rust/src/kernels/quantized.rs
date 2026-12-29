@@ -63,6 +63,14 @@ struct Single {
     d: f32,
 }
 
+impl Single {
+    /// 64 of the integers, and the sum of each 16.
+    #[inline(always)]
+    fn quarter(&self, i: usize) -> Option<(&[[u8; 32]; 2], &[i16; 4])> {
+        Some((self.q.get(i)?, self.sums.as_chunks().0.get(i)?))
+    }
+}
+
 impl Default for Single {
     fn default() -> Self {
         Single {
@@ -440,8 +448,8 @@ impl Weights for Q4K {
             for (i, (w, by)) in w.iter().zip(by.as_chunks().0).enumerate() {
                 let w = s.split(w);
                 for (n, x) in n.iter_mut().zip(x) {
-                    if let Some(q) = x.get(b).and_then(|x| x.q.get(i)) {
-                        *n = s.add_dot_by(*n, w, s.pair(q), by);
+                    if let Some((q, sums)) = x.get(b).and_then(|x| x.quarter(i)) {
+                        *n = s.add_all_by(*n, w, (s.pair(q), sums), by);
                     }
                 }
             }
@@ -572,8 +580,8 @@ impl Weights for Q6K {
             let quarters = Q6K::quarters(s, low, high);
             for (i, (w, by)) in quarters.into_iter().zip(by.as_chunks().0).enumerate() {
                 for (n, x) in n.iter_mut().zip(x) {
-                    if let Some(q) = x.get(b).and_then(|x| x.q.get(i)) {
-                        *n = s.add_dot_by(*n, w, s.pair(q), by);
+                    if let Some((q, sums)) = x.get(b).and_then(|x| x.quarter(i)) {
+                        *n = s.add_all_by(*n, w, (s.pair(q), sums), by);
                     }
                 }
             }

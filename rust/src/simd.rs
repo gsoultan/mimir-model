@@ -203,6 +203,18 @@ pub(crate) trait Simd: Copy + Floats<<Self as Simd>::F> + Floats<<Self as Simd>:
     /// Adds to `sums` what `dot_by` gives for each half, with a factor for
     /// each 16 bytes.
     fn add_dot_by(self, sums: Self::II, w: Self::BB, x: Self::BB, by: &[i16; 4]) -> Self::II;
+    /// The same for those who only need the sum of all lanes: any lane may
+    /// get any of the products. With x comes the sum of each 16 of its bytes.
+    #[inline(always)]
+    fn add_all_by(
+        self,
+        sums: Self::II,
+        w: Self::BB,
+        (x, _): (Self::BB, &[i16; 4]),
+        by: &[i16; 4],
+    ) -> Self::II {
+        self.add_dot_by(sums, w, x, by)
+    }
     fn halves(self, x: Self::II) -> [Self::I; 2];
     /// The sums of two products each.
     fn madd(self, a: &[i16; 16], b: &[i16; 16]) -> Self::I;
@@ -568,6 +580,30 @@ impl Simd for Plain {
             self.add_i(s0, self.dot_by(w0, x0, [a, b])),
             self.add_i(s1, self.dot_by(w1, x1, [c, d])),
         ]
+    }
+
+    /// Compilers turn the sum of 16 products into one instruction where the
+    /// CPU has it, as Arm's do, but only if either number may be negative as
+    /// far as they can tell. So the weights are taken for 32 less.
+    #[inline(always)]
+    fn add_all_by(
+        self,
+        mut sums: [[i32; 8]; 2],
+        w: [[u8; 32]; 2],
+        (x, sums_x): ([[u8; 32]; 2], &[i16; 4]),
+        by: &[i16; 4],
+    ) -> [[i32; 8]; 2] {
+        let w = w.as_flattened().as_chunks::<16>().0;
+        let x = x.as_flattened().as_chunks::<16>().0;
+        let to = sums.as_flattened_mut().iter_mut();
+        for ((((to, w), x), sum), by) in to.zip(w).zip(x).zip(sums_x).zip(by) {
+            let mut n = 32 * i32::from(*sum);
+            for (w, x) in w.iter().zip(x) {
+                n += i32::from(w.wrapping_sub(32) as i8) * i32::from(*x as i8);
+            }
+            *to += n * i32::from(*by);
+        }
+        sums
     }
 
     #[inline(always)]
@@ -2465,7 +2501,14 @@ mod tests {
             for (y, x) in shorts.iter_mut().zip(self.w.chunks(2)) {
                 *y = i16::from_le_bytes([x[0], x[1]]);
             }
-            let [low, high] = s.halves(s.add_dot_by(sums, w2, x2, &[1, 2, -3, 4]));
+            let by = [1, 2, -3, 4];
+            let sum = |x: &[u8]| x.iter().map(|x| i16::from(*x as i8)).sum();
+            let [low, high] = [sum(&self.x[..16]), sum(&self.x[16..])];
+            let all = s.add_all_by(sums, w2, (x2, &[low, high, low, high]), &by);
+            let sums = s.add_dot_by(sums, w2, x2, &by);
+            let total = |x: S::II| s.ints(x).iter().sum::<i32>();
+            assert_eq!(total(all), total(sums));
+            let [low, high] = s.halves(sums);
             vec![
                 bits(s.add(a, b)),
                 bits(s.sub(a, b)),
