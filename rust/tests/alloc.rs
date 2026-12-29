@@ -241,6 +241,23 @@ fn warm_paths_allocate_nothing() {
     let y = b.call(0, "swiglu.v1", &[y, x], shape, vec![]);
     b.output(0, "y", y);
     models.push(("products".into(), b.bytes()));
+    // A convolution with something after it, and pooling.
+    let mut b = common::graphs::Build::new();
+    let shape: (DType, &[i64]) = (DType::F32, &[1, 12, 40, 40]);
+    let x = b.input(0, "x", shape.0, shape.1);
+    let w = b.input(0, "w", shape.0, &[12, 12, 3, 3]);
+    let pads = vec![common::graphs::ints("pads", &[1, 1, 1, 1])];
+    let y = b.call(0, "conv2d.v1", &[x, w], shape, pads);
+    let y = b.op(0, Opcode::ADD, &[y, x], shape, vec![]);
+    let half: (DType, &[i64]) = (DType::F32, &[1, 12, 40, 39]);
+    let [one, two] = [0, 1].map(|first| {
+        let begin = common::graphs::ints("begin", &[0, 0, 0, first]);
+        let end = common::graphs::ints("end", &[1, 12, 40, first + 39]);
+        b.op(0, Opcode::SHRINK, &[y], half, vec![begin, end])
+    });
+    let y = b.op(0, Opcode::MAX, &[one, two], half, vec![]);
+    b.output(0, "y", y);
+    models.push(("pictures".into(), b.bytes()));
     for ((name, bytes), fast) in models.iter().flat_map(|m| [(m, false), (m, true)]) {
         let file = File::parse(bytes).unwrap();
         let program = mim::interp::Program::load(&file).unwrap().fast_paths(fast);

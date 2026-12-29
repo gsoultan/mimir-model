@@ -5,6 +5,7 @@ use super::plan::{Builder, PlanAttr, Turns, Work, T};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Opcode};
 use crate::kernels::composite::{sortable, Conv, Linear, Tolerance};
+use crate::kernels::conv::Fast;
 use crate::kernels::transformer::{self, Gate};
 use crate::tensor::Dims;
 use crate::{math, DType};
@@ -738,7 +739,15 @@ impl Builder<'_, '_> {
             before: [top, left],
         };
         let shape = [x.dim(0), filters, ho, wo];
-        let mut y = self.step(Work::Conv(conv), &[xc, wc], cd, &shape)?;
+        let fast = match self.prog.fast && cd == DType::F32 {
+            true => Fast::new(&conv, &x.shape, &w.shape, &shape),
+            false => None,
+        };
+        let work = match fast {
+            Some(fast) => Work::FastConv(Box::new(fast), Vec::new()),
+            None => Work::Conv(conv),
+        };
+        let mut y = self.step(work, &[xc, wc], cd, &shape)?;
         if let Some(b) = inputs.get(2) {
             expect("the bias", b, x.dtype, &[filters])?;
             let b = self.cast(*b, cd)?;

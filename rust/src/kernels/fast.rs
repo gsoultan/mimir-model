@@ -3,8 +3,9 @@
 //! composite's tolerance rather than to its body's exact bits.
 //!
 //! The results are still reproducible: the order of every sum is fixed by
-//! the code, not by the CPU, and no multiply and add is ever fused, so each
-//! CPU and any number of threads give the same bits.
+//! the code, not by the CPU, and no multiply and add is ever fused here, so
+//! each CPU and any number of threads give the same bits. Those of
+//! convolutions, in [`super::conv`], always are.
 
 use super::composite::sized;
 use super::walk::Elem;

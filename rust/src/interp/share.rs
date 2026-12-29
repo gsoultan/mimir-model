@@ -1,11 +1,13 @@
 //! Threads that share the work of long steps.
 //!
-//! A step is cut into parts, which the threads take in turn, so that a slow
-//! or busy core does not hold the others up. The thread that runs the
-//! session takes parts too, and needs none of the others: if they are slow
-//! to wake, it does all of the work. Each part is computed into memory of
-//! its own and gives the same bits whoever computes it, so results do not
-//! depend on the number of threads.
+//! A step is cut into units, of which the threads take some at a time,
+//! fewer and fewer towards the end, so that a slow or busy core does not
+//! hold the others up. The thread that runs the session takes some too, and
+//! needs none of the others: if they are slow to wake, it does all of the
+//! work. Each computes a few units into memory of its own and copies them to
+//! the output, which only one does at a time, before it goes on. A unit has
+//! the same bits whoever computes it, so results do not depend on the number
+//! of threads.
 //!
 //! During a step the session's memory is lent to the threads under a
 //! read-write lock: they read it, and only once all of them have let go
@@ -14,21 +16,24 @@
 use super::plan::{Place, Plan, Step, Work, T};
 use super::{Program, Session, MAX_INPUTS};
 use crate::error::{bail, Code, Error, Result};
-use crate::kernels::composite::{self, Activations, Conv, Linear, Tick};
+use crate::graph::Opcode;
+use crate::kernels::composite::{self, sized, Activations, Conv, Linear, Tick};
+use crate::kernels::conv::{self, Fast, With, MAX_THEN};
 use crate::kernels::transformer::{self, Attention, Gate};
 use crate::simd::Level;
 use crate::tensor::{TensorMut, TensorRef};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-/// Parts for each thread.
-const PARTS: usize = 8;
-
 /// The least work, in nanoseconds of one core or so, worth sharing.
 const WORTH: usize = 20_000;
+
+/// The least work to take at a time.
+const LEAST: usize = 4_000;
 
 /// How long to look out for the next step before sleeping. Between two long
 /// steps of a run there are only short ones.
@@ -39,6 +44,7 @@ const LOOK_OUT: Duration = Duration::from_micros(50);
 enum Kernel {
     Matmul,
     Conv(Conv),
+    FastConv(Fast, [Option<(Opcode, With)>; MAX_THEN]),
     Linear(Linear),
     Attention(Attention),
     Gated(Gate),
@@ -50,30 +56,35 @@ enum Kernel {
 pub(super) struct Cut {
     kernel: Kernel,
     /// What the output is made of: rows, planes, heads; for `Linear`, rows
-    /// of the weight.
+    /// of the weight; for `FastConv`, its pieces.
     units: usize,
-    /// The bytes of each, one after another; 0 if they are not.
+    /// The bytes of each, one after another; 0 if they are not. And those
+    /// of the output.
     bytes: usize,
-    /// Parts, and the units of each but the last.
-    parts: usize,
+    size: usize,
+    /// How many are computed at a time, and the fewest to take.
     each: usize,
+    /// Of what is left, a thread takes one part in this many.
+    share: usize,
+    /// Those from a multiple of this on have work in common.
+    together: usize,
     out: T,
     inputs: [Option<T>; MAX_INPUTS],
 }
 
 impl Cut {
-    /// How to cut a step into parts, if that is worth it.
+    /// How to cut a step, if that is worth it.
     pub(super) fn new(s: &Step, threads: usize) -> Option<Cut> {
         let [out] = s.outputs.as_slice() else {
             return None;
         };
-        let mut inputs = [None; MAX_INPUTS];
-        for (to, t) in inputs.iter_mut().zip(&s.inputs) {
-            *to = Some(*t);
+        if threads < 2 {
+            return None;
         }
         let dim = |back: usize| out.rank().checked_sub(back).map_or(1, |i| out.dim(i));
         let product = |n: &[usize]| n.iter().fold(1usize, |a, n| a.saturating_mul(*n));
         let elems = product(&out.shape);
+        let mut together = 1;
         // The units, units that belong together, and nanoseconds in all.
         let (kernel, units, step, work) = match &s.work {
             Work::Matmul => {
@@ -85,6 +96,18 @@ impl Cut {
                 let w = s.inputs.get(1).map_or(0, |w| product(&w.shape));
                 let work = elems.saturating_mul(w / dim(3).max(1)) / 4;
                 (Kernel::Conv(*c), elems / (dim(1) * dim(2)).max(1), 1, work)
+            }
+            Work::FastConv(c, ops) => {
+                if c.work() < WORTH {
+                    return None;
+                }
+                let c = c.divided(threads);
+                let mut then = [None; MAX_THEN];
+                for (to, op) in then.iter_mut().zip(ops) {
+                    *to = Some(*op);
+                }
+                together = c.together();
+                (Kernel::FastConv(c, then), c.pieces(), 1, c.work())
             }
             Work::Linear(l) => {
                 let each = match l.tolerance {
@@ -108,101 +131,147 @@ impl Cut {
             }
             _ => return None,
         };
-        let each = units
-            .div_ceil(threads.checked_mul(PARTS)?)
-            .checked_next_multiple_of(step)?;
-        let parts = units.div_ceil(each.max(1));
-        if work < WORTH || parts < 2 {
+        let steps = units.div_ceil(step);
+        if work < WORTH || steps < 2 {
             return None;
         }
+        let size = crate::tensor::tensor_size(out.dtype, &out.shape).ok()?;
         let bytes = match kernel {
-            Kernel::Linear(_) => 0,
+            Kernel::Linear(_) | Kernel::FastConv(..) => 0,
             Kernel::Gated(_) => 32,
-            _ => crate::tensor::tensor_size(out.dtype, &out.shape).ok()? / units,
+            _ => size / units,
         };
+        let mut inputs = [None; MAX_INPUTS];
+        for (to, t) in inputs.iter_mut().zip(&s.inputs) {
+            *to = Some(*t);
+        }
+        // As many as take long enough to be worth taking, but so that there
+        // are some for each thread.
+        let each = LEAST.div_ceil((work / steps).max(1));
         Some(Cut {
             kernel,
             units,
             bytes,
-            parts,
-            each,
+            size,
+            each: each.min(steps.div_ceil(threads)) * step,
+            share: threads * 2,
+            together,
             out: *out,
             inputs,
         })
     }
 
-    /// The first unit of part `i`, and how many it has.
-    fn part(&self, i: usize) -> (usize, usize) {
-        let first = i * self.each;
-        (first, self.each.min(self.units.saturating_sub(first)))
+    /// The units to take when those before `first` are taken.
+    fn some(&self, first: usize) -> Range<usize> {
+        let left = self.units.saturating_sub(first);
+        let n = (left / self.share)
+            .next_multiple_of(self.each)
+            .max(self.each)
+            .min(left);
+        let mut end = first + n;
+        if n > self.together {
+            // Up to where others begin.
+            end -= end % self.together;
+        }
+        first..end
     }
 
-    /// Computes part `i` into `to`.
+    /// How many threads there is work for.
+    fn threads(&self) -> usize {
+        self.units.div_ceil(self.each)
+    }
+
+    /// Grows a thread's memory to what computing any of the units needs.
+    fn ready(&self, own: &mut Own) -> Result<()> {
+        match &self.kernel {
+            Kernel::FastConv(c, _) => c.ready(&mut own.conv)?,
+            Kernel::Linear(l) => {
+                sized(&mut own.floats, l.room(self.each)?)?;
+            }
+            Kernel::Attention(a) => {
+                sized(&mut own.floats, a.room()?)?;
+            }
+            _ => {}
+        }
+        sized(&mut own.bytes, self.each * self.bytes)?;
+        Ok(())
+    }
+
+    /// Computes some units and puts them into the output.
     fn compute(
         &self,
-        i: usize,
+        units: Range<usize>,
         inputs: &[TensorRef<'_>; MAX_INPUTS],
-        acts: &Activations,
+        lent: &Lent,
         level: Level,
-        to: &mut Part,
+        own: &mut Own,
         tick: Tick<'_>,
     ) -> Result<()> {
-        let (first, count) = self.part(i);
-        let [x, y, z, mask] = inputs;
-        if let Kernel::Linear(l) = &self.kernel {
-            l.part((first, count), [x, y], acts, level, &mut to.floats, tick)?;
+        let [x, y, z, mask, ..] = inputs;
+        let put = |f: &dyn Fn(&mut [u8])| {
+            let mut out = lock(&lent.out);
+            f(out.get_mut(..self.size).unwrap_or(&mut []));
+        };
+        if let Kernel::FastConv(c, then) = &self.kernel {
+            let ops = then.iter().map_while(|t| *t);
+            let operands = conv::Operands::new(c, ops, inputs);
+            for i in units {
+                tick()?;
+                c.compute(i, &operands, level, &mut own.conv)?;
+                put(&|out| c.put(i, &own.conv, out));
+            }
             return Ok(());
         }
-        // What this part has of a tensor as long as the output; the last
-        // eight elements of a gate may be fewer.
-        let from = first * self.bytes;
-        let to_end = |d: &[u8]| (from + count * self.bytes).min(d.len());
-        let some = |t: &TensorRef<'_>| (from.min(t.data.len()), to_end(t.data));
-        let size = match self.kernel {
-            Kernel::Gated(_) => to_end(x.data).saturating_sub(from),
-            _ => count * self.bytes,
-        };
-        let mut out = TensorMut {
-            dtype: self.out.dtype,
-            shape: &self.out.shape,
-            data: composite::sized(&mut to.bytes, size)?,
-        };
-        let second = self.inputs.get(1).is_some_and(|t| t.is_some());
-        let fourth = self.inputs.get(3).is_some_and(|t| t.is_some());
-        match &self.kernel {
-            Kernel::Matmul => composite::matmul(first, x, y, &mut out, tick),
-            Kernel::Conv(c) => composite::conv2d(c, first, x, y, &mut out, tick),
-            Kernel::Attention(a) => {
-                let (mask, floats) = (fourth.then_some(mask), &mut to.floats);
-                transformer::attention((a, first), [x, y, z], mask, level, &mut out, floats, tick)
+        for first in units.clone().step_by(self.each) {
+            let count = self.each.min(units.end - first);
+            if let Kernel::Linear(l) = &self.kernel {
+                let rows = (first, count);
+                let from = l.part(rows, [x, y], &lent.acts, level, &mut own.floats, tick)?;
+                put(&|out| l.put(rows, from, out));
+                continue;
             }
-            Kernel::Gated(g) => {
-                transformer::gated(*g, cut(x, some(x)), cut(y, some(y)), level, out.data);
-                Ok(())
+            // What these have of a tensor as long as the output; the last
+            // eight elements of a gate may be fewer.
+            let from = first * self.bytes;
+            let end = |d: &[u8]| (from + count * self.bytes).min(d.len());
+            let some = |t: &TensorRef<'_>| (from.min(t.data.len()), end(t.data));
+            let size = match self.kernel {
+                Kernel::Gated(_) => end(x.data).saturating_sub(from),
+                _ => count * self.bytes,
+            };
+            let mut to = TensorMut {
+                dtype: self.out.dtype,
+                shape: &self.out.shape,
+                data: sized(&mut own.bytes, size)?,
+            };
+            let second = self.inputs.get(1).is_some_and(|t| t.is_some());
+            let fourth = self.inputs.get(3).is_some_and(|t| t.is_some());
+            match &self.kernel {
+                Kernel::Matmul => composite::matmul(first, x, y, &mut to, tick)?,
+                Kernel::Conv(c) => composite::conv2d(c, first, x, y, &mut to, tick)?,
+                Kernel::Attention(a) => {
+                    let (mask, floats) = (fourth.then_some(mask), &mut own.floats);
+                    let qkv = [x, y, z];
+                    transformer::attention((a, first), qkv, mask, level, &mut to, floats, tick)?;
+                }
+                Kernel::Gated(g) => {
+                    tick()?;
+                    transformer::gated(*g, cut(x, some(x)), cut(y, some(y)), level, to.data);
+                }
+                Kernel::RmsNorm { n, epsilon } => {
+                    tick()?;
+                    let scale = second.then_some(y.data);
+                    transformer::rms_norm(cut(x, some(x)), *n, *epsilon, scale, level, to.data);
+                }
+                Kernel::Linear(_) | Kernel::FastConv(..) => {}
             }
-            Kernel::RmsNorm { n, epsilon } => {
-                let scale = second.then_some(y.data);
-                transformer::rms_norm(cut(x, some(x)), *n, *epsilon, scale, level, out.data);
-                Ok(())
-            }
-            Kernel::Linear(_) => Ok(()),
+            put(&|out| {
+                if let Some(out) = out.get_mut(from..from + size) {
+                    out.copy_from_slice(to.data);
+                }
+            });
         }
-    }
-
-    /// Puts what part `i` computed into the output.
-    fn put(&self, i: usize, from: &Part, out: &mut [u8]) {
-        let (first, count) = self.part(i);
-        if let Kernel::Linear(l) = &self.kernel {
-            l.put((first, count), &from.floats, out);
-            return;
-        }
-        let from_byte = first * self.bytes;
-        let end = (from_byte + count * self.bytes).min(out.len());
-        if let Some(to) = out.get_mut(from_byte..end) {
-            for (to, x) in to.iter_mut().zip(&from.bytes) {
-                *to = *x;
-            }
-        }
+        Ok(())
     }
 }
 
@@ -210,15 +279,15 @@ fn cut<'t>(t: &TensorRef<'t>, (from, to): (usize, usize)) -> &'t [u8] {
     t.data.get(from..to).unwrap_or(&[])
 }
 
-/// The result of a part and the memory it takes.
+/// Working memory of a thread.
 #[derive(Debug, Default)]
-struct Part {
+struct Own {
     floats: Vec<f32>,
     bytes: Vec<u8>,
-    error: Option<Error>,
+    conv: conv::Own,
 }
 
-/// What the threads read during a step.
+/// What the threads have during a step.
 #[derive(Debug, Default)]
 struct Lent {
     /// The step; none between steps.
@@ -229,6 +298,14 @@ struct Lent {
     acts: Activations,
     /// Copies of the operands that are inputs of the run.
     given: [Vec<u8>; MAX_INPUTS],
+    /// Where the output goes.
+    out: Mutex<Vec<u8>>,
+}
+
+/// Locks, whether or not a thread has panicked holding it: what is behind
+/// the locks of this module is whole at any time.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Lent {
@@ -255,14 +332,16 @@ pub struct Workers<'p, 'a> {
     /// Held by the session whose step is being shared.
     busy: Mutex<()>,
     lent: RwLock<Lent>,
-    parts: Vec<Mutex<Part>>,
+    /// Working memory for each thread, the caller's first.
+    own: Vec<Mutex<Own>>,
     /// Counts the steps shared, to tell the threads of a new one.
     round: AtomicUsize,
-    /// The next part to take, and how many are finished.
+    /// The next unit to take, and how many are finished.
     next: AtomicUsize,
     done: AtomicUsize,
-    /// Tells the threads to drop the step.
+    /// Tells the threads to drop the step, and why.
     halt: AtomicBool,
+    error: Mutex<Option<Error>>,
     /// Tells them to end.
     quit: AtomicBool,
 }
@@ -311,11 +390,12 @@ impl<'a> Program<'a> {
             threads: OnceLock::new(),
             busy: Mutex::new(()),
             lent: RwLock::default(),
-            parts: (0..threads * PARTS).map(|_| Mutex::default()).collect(),
+            own: (0..threads).map(|_| Mutex::default()).collect(),
             round: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             halt: AtomicBool::new(false),
+            error: Mutex::new(None),
             quit: AtomicBool::new(false),
         };
         let up = AtomicUsize::new(0);
@@ -323,11 +403,12 @@ impl<'a> Program<'a> {
             let _quit = Quit(&pool);
             // If the system gives fewer threads, those have to do.
             let started: Vec<_> = (1..threads)
-                .map_while(|_| {
+                .map_while(|i| {
                     let name = thread::Builder::new().name("mim".into());
-                    let t = name.spawn_scoped(scope, || {
+                    let (up, pool) = (&up, &pool);
+                    let t = name.spawn_scoped(scope, move || {
                         up.fetch_add(1, Release);
-                        pool.work();
+                        pool.work(i);
                     });
                     let t = t.ok()?;
                     Some(t.thread().clone())
@@ -359,8 +440,8 @@ impl<'p, 'a> Workers<'p, 'a> {
         self.threads.get().map_or(0, Vec::len) + 1
     }
 
-    /// What each thread does.
-    fn work(&self) {
+    /// What thread `i` does.
+    fn work(&self, i: usize) {
         let mut seen = 0;
         loop {
             let mut since = None;
@@ -386,7 +467,7 @@ impl<'p, 'a> Workers<'p, 'a> {
             let lent = self.lent.read().unwrap_or_else(PoisonError::into_inner);
             // It may be over already.
             if let (Some(cut), Some(plan)) = (&lent.cut, &lent.plan) {
-                self.take(cut, plan, &lent, &|| {
+                self.take(i, cut, plan, &lent, &|| {
                     if self.halt.load(Relaxed) {
                         bail!(Stopped, "the run was stopped");
                     }
@@ -396,8 +477,13 @@ impl<'p, 'a> Workers<'p, 'a> {
         }
     }
 
-    /// Computes parts until none are left or one fails.
-    fn take(&self, cut: &Cut, plan: &Plan, lent: &Lent, tick: Tick<'_>) {
+    /// Takes and computes units until none are left or one fails, as thread
+    /// `who`.
+    fn take(&self, who: usize, cut: &Cut, plan: &Plan, lent: &Lent, tick: Tick<'_>) {
+        let Some(own) = self.own.get(who) else {
+            return;
+        };
+        let own = &mut lock(own);
         let mut inputs = [super::EMPTY; MAX_INPUTS];
         for (i, (to, t)) in inputs.iter_mut().zip(&cut.inputs).enumerate() {
             if let Some(t) = t {
@@ -408,23 +494,34 @@ impl<'p, 'a> Workers<'p, 'a> {
                 };
             }
         }
+        let mut first = self.next.load(Acquire);
         loop {
-            let i = self.next.fetch_add(1, AcqRel);
-            let Some(part) = self.parts.get(i).filter(|_| i < cut.parts) else {
+            let units = cut.some(first);
+            if units.is_empty() {
                 return;
-            };
-            let mut part = part.lock().unwrap_or_else(PoisonError::into_inner);
-            let level = self.prog.level;
-            part.error = cut
-                .compute(i, &inputs, &lent.acts, level, &mut part, tick)
-                .err();
-            if part.error.is_some() {
-                // The others are of no use now.
-                self.halt.store(true, Release);
-                self.next.store(cut.parts, Release);
             }
-            drop(part);
-            self.done.fetch_add(1, AcqRel);
+            let taken = self
+                .next
+                .compare_exchange_weak(first, units.end, AcqRel, Acquire);
+            if let Err(now) = taken {
+                first = now;
+                continue;
+            }
+            let count = units.len();
+            let level = self.prog.level;
+            if let Err(e) = cut.compute(units, &inputs, lent, level, own, tick) {
+                // The other threads report only that they were stopped.
+                let mut error = lock(&self.error);
+                if error.is_none() || e.code() != Code::Stopped {
+                    *error = Some(e);
+                }
+                // What is left is of no use now.
+                self.halt.store(true, Release);
+                self.next.store(cut.units, Release);
+                return;
+            }
+            self.done.fetch_add(count, AcqRel);
+            first = self.next.load(Acquire);
         }
     }
 
@@ -445,11 +542,12 @@ impl<'p, 'a> Workers<'p, 'a> {
                 done?;
             }
         }
-        let (at, len) = run.buffer(&cut.out);
-        let mut out = match run.bufs.get_mut(at) {
-            Some(b) => std::mem::take(b),
-            None => Vec::new(),
-        };
+        // Here rather than by each thread, whose turn to compute this may
+        // come only in a later run, which allocates nothing.
+        for own in &self.own {
+            cut.ready(&mut lock(own))?;
+        }
+        let out = run.buffer(&cut.out);
         {
             let mut lent = write();
             for (i, t) in cut.inputs.iter().enumerate() {
@@ -457,29 +555,31 @@ impl<'p, 'a> Workers<'p, 'a> {
                 if let (Some(t), Some(Place::Input(_)), Some(g)) = (t, place, lent.given.get_mut(i))
                 {
                     let data = run.tensor(t).data;
-                    composite::sized(g, data.len())?.copy_from_slice(data);
+                    sized(g, data.len())?.copy_from_slice(data);
                 }
             }
             lent.cut = Some(*cut);
             lent.plan = Some(Arc::clone(run.plan));
             lent.swap(run);
+            lent.part(out);
             self.next.store(0, Release);
             self.done.store(0, Release);
             self.halt.store(false, Release);
         }
         self.round.fetch_add(1, AcqRel);
-        for t in self.threads.get().into_iter().flatten().take(cut.parts - 1) {
+        let others = cut.threads().saturating_sub(1);
+        for t in self.threads.get().into_iter().flatten().take(others) {
             t.unpark();
         }
         {
             let lent = self.lent.read().unwrap_or_else(PoisonError::into_inner);
             let until = run.until;
-            self.take(cut, run.plan, &lent, &|| until.check());
+            self.take(0, cut, run.plan, &lent, &|| until.check());
         }
-        // The last parts end soon after this thread's own. No longer than
-        // that, and then `write` sleeps until they have.
+        // The last units are done soon after this thread's own. No longer
+        // than that, and then `write` sleeps until they are.
         let since = Instant::now();
-        while self.done.load(Acquire) < cut.parts
+        while self.done.load(Acquire) < cut.units
             && !self.halt.load(Acquire)
             && since.elapsed() < LOOK_OUT
         {
@@ -487,26 +587,14 @@ impl<'p, 'a> Workers<'p, 'a> {
         }
         {
             let mut lent = write();
+            lent.part(out);
             lent.swap(run);
             (lent.cut, lent.plan) = (None, None);
         }
-        let mut done = Ok(());
-        let halted = self.halt.load(Acquire);
-        for (i, part) in self.parts.iter().enumerate().take(cut.parts) {
-            let mut part = part.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(e) = part.error.take() {
-                // The other threads report only that they were stopped.
-                if done.is_ok() || e.code() != Code::Stopped {
-                    done = Err(e);
-                }
-            } else if !halted {
-                cut.put(i, &part, out.get_mut(..len).unwrap_or(&mut []));
-            }
+        match lock(&self.error).take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-        if let Some(b) = run.bufs.get_mut(at) {
-            *b = out;
-        }
-        done
     }
 }
 
@@ -516,5 +604,57 @@ impl Lent {
         std::mem::swap(&mut self.bufs, run.bufs);
         std::mem::swap(&mut self.vars, run.vars);
         std::mem::swap(&mut self.acts, &mut run.scratch.acts);
+    }
+
+    /// Exchanges the buffer of the output with `out`: it is written while the
+    /// others are read.
+    fn part(&mut self, (at, _): (usize, usize)) {
+        let out = self.out.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = self.bufs.get_mut(at) {
+            std::mem::swap(b, out);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::DType;
+
+    #[test]
+    fn every_unit_is_taken_once() {
+        let t = T {
+            st: 0,
+            dtype: DType::F32,
+            shape: Default::default(),
+        };
+        for units in [1, 2, 7, 16, 60, 1000, 4096] {
+            for each in [1, 2, 3, 16, 50] {
+                for (share, together) in [(4, 1), (4, 6), (16, 1), (16, 32), (16, 5000)] {
+                    let cut = Cut {
+                        kernel: Kernel::Matmul,
+                        units,
+                        bytes: 4,
+                        size: 4 * units,
+                        each,
+                        share,
+                        together,
+                        out: t,
+                        inputs: [None; MAX_INPUTS],
+                    };
+                    let what = format!("{units} by {each}, {share}, {together}");
+                    let (mut first, mut turns) = (0, 0);
+                    while first < units {
+                        let some = cut.some(first);
+                        assert_eq!(some.start, first, "{what}");
+                        assert!(some.end > first && some.end <= units, "{what}: {some:?}");
+                        (first, turns) = (some.end, turns + 1);
+                    }
+                    assert!(turns <= units.div_ceil(each).max(1) * 2, "{what}: {turns}");
+                    assert!(cut.some(units).is_empty() && cut.some(units + 9).is_empty());
+                }
+            }
+        }
     }
 }

@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::graphs::{float, int, named, string, Build};
+use common::graphs::{float, int, ints, named, string, Build};
 use mim::graph::AttrBuf;
 use mim::interp::Program;
 use mim::{DType, File, Opcode, Tensor};
@@ -224,6 +224,85 @@ fn products() {
                     check(&what, y[i * n + j], want, (k + 2) as f64 * U * size + half);
                 }
             }
+        }
+    }
+}
+
+/// `conv2d` from its definition, with the tolerance of each output.
+#[test]
+fn convolutions() {
+    let mut r = Rand(0x5EED_CAFE_F00D_1234);
+    for case in 0..400 {
+        let (nb, groups) = (1 + r.below(2), 1 + r.below(3));
+        let (per, each) = (1 + r.below(6), 1 + r.below(12));
+        let (channels, filters) = (groups * per, groups * each);
+        // The size, kernel, stride, dilation, and padding at both ends.
+        let axis = |r: &mut Rand| loop {
+            let [n, k] = [1 + r.below(24), 1 + r.below(4)];
+            let [s, d, lo, hi] = [1 + r.below(3), 1 + r.below(3), r.below(4), r.below(4)];
+            if let Some(room) = (n + lo + hi).checked_sub((k - 1) * d + 1) {
+                return ([n, k, s, d], [lo, hi], room / s + 1);
+            }
+        };
+        let ([h, kh, sh, dh], v, ho) = axis(&mut r);
+        let ([wd, kw, sw, dw], u, wo) = axis(&mut r);
+        let scale = [1.0, 1e-3, 1e12, 1e-30][r.below(4)];
+        let x = r.floats(nb * channels * h * wd, scale);
+        let w = r.floats(filters * per * kh * kw, 1.0);
+        let b = r.floats(filters, scale);
+        let (xt, wt) = (
+            f32t(&[nb, channels, h, wd], &x),
+            f32t(&[filters, per, kh, kw], &w),
+        );
+        let bt = f32t(&[filters], &b);
+        let bias = r.below(2) == 0;
+        let inputs = [&xt, &wt, &bt];
+        let pair = |a: usize, b: usize| [a as i64, b as i64];
+        let attrs = [
+            ints("strides", &pair(sh, sw)),
+            ints("dilations", &pair(dh, dw)),
+            ints("pads", &[pair(v[0], v[1]), pair(u[0], u[1])].concat()),
+            int("groups", groups as i64),
+        ];
+        let out = [nb, filters, ho, wo];
+        let y = call(
+            "conv2d.v1",
+            &attrs,
+            &inputs[..2 + usize::from(bias)],
+            &out,
+            true,
+        );
+        for (i, y) in y.iter().enumerate() {
+            let (rest, column) = (i / wo, i % wo);
+            let (f, row) = (rest / ho, rest % ho);
+            let (image, f) = (f / filters, f % filters);
+            let (mut want, mut size) = (0.0, 0.0);
+            for t in 0..per * kh * kw {
+                let (ch, k, j) = (t / kw / kh, t / kw % kh, t % kw);
+                let at = [
+                    (row * sh + k * dh).checked_sub(v[0]).filter(|a| *a < h),
+                    (column * sw + j * dw).checked_sub(u[0]).filter(|a| *a < wd),
+                ];
+                let [Some(a), Some(c)] = at else { continue };
+                let plane = image * channels + f / each * per + ch;
+                let x = f64::from(x[(plane * h + a) * wd + c]);
+                let term = x * f64::from(w[f * per * kh * kw + t]);
+                want += term;
+                size += term.abs();
+            }
+            let mut tolerance = (per * kh * kw) as f64 * U * size;
+            if bias {
+                // The spec allows `u |b|` for adding the bias, but doing
+                // so rounds the sum with it, in the canonical body too.
+                want += f64::from(b[f]);
+                tolerance += U * (f64::from(b[f].abs()) + size);
+            }
+            check(
+                &format!("case {case}: output {i} of {out:?}"),
+                *y,
+                want,
+                tolerance,
+            );
         }
     }
 }

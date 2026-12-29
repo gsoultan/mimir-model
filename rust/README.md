@@ -120,7 +120,10 @@ write signed files with an Ed25519 of the caller's.
 By default every result has the bits of the standard library's canonical
 bodies. `fast_paths(true)` lets a program use the spec's tolerances to run
 language models faster: weights are multiplied while still quantized, and
-activations are quantized where the graph allows it. The results stay within
+activations are quantized where the graph allows it. Convolutions and pooling
+run in vector registers, together with the elementwise operations that follow
+them; their multiply-adds are fused, and computed in plain Rust to the same
+bits where the CPU has no instruction for it. The results stay within
 the tolerances the graph declares, and are the same bits on every CPU and for
 any number of threads. `with_threads` shares the large steps of a run among
 the threads it starts, and stops them when it returns:
@@ -141,7 +144,7 @@ instead of being copied, and is put back as it was if the run fails.
 
 | rule | how it is checked |
 | --- | --- |
-| No panic, no crash | `unsafe` is denied everywhere except three small modules: `src/map.rs`, which has the system map a file into memory, for `mim::map` alone, whose caller must see to it that nobody changes the file meanwhile; and `src/sha256_hw.rs` for the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) and `src/simd.rs` for its vector instructions (x86 AVX2 and AVX-512). The last two check at run time that the CPU has them and touch memory only through fixed-size array references; the first is tested against the FIPS vectors and the portable code, the second to give the same bits as portable code for every operation. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (2,400 of them, and with `MIM_FUZZ=300` 720,000); `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 44,000 damaged models and checkpoints, `tests/export.rs` exports 25,600 damaged files, and `tests/source.rs` reads 3,000 damaged files piece by piece, and `tests/remote.rs` is lied to by servers; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. A job tries other damaged files every night, 300 to 30,000 times as many. |
+| No panic, no crash | `unsafe` is denied everywhere except three small modules: `src/map.rs`, which has the system map a file into memory, for `mim::map` alone, whose caller must see to it that nobody changes the file meanwhile; and `src/sha256_hw.rs` for the CPU's SHA-256 instructions (x86 SHA-NI, Arm SHA2) and `src/simd.rs` for its vector instructions (x86 AVX2 with FMA, and AVX-512). The last two check at run time that the CPU has them and touch memory only through fixed-size array references; the first is tested against the FIPS vectors and the portable code, the second to give the same bits as portable code for every operation. Clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!` and unchecked indexing in library code. Every offset, length and count in a file is checked before use, with overflow-safe arithmetic. `tests/container.rs` rejects the spec's hostile corpus with the spec's error codes and feeds the reader tens of thousands of mutated files; `tests/graph.rs` and `tests/training.rs` do the same to their sections; `tests/conformance.rs` runs 150,000 random operations on random tensors; `tests/interp.rs` damages the graphs of real models and runs them (2,400 of them, and with `MIM_FUZZ=300` 720,000); `tests/fuse.rs` runs 6,000 random networks of convolutions and pooling; `tests/tokenizer.rs` makes 3,000 vocabularies of nonsense; `tests/import.rs` imports 44,000 damaged models and checkpoints, `tests/export.rs` exports 25,600 damaged files, and `tests/source.rs` reads 3,000 damaged files piece by piece, and `tests/remote.rs` is lied to by servers; graphs are tested with subgraphs nested 200,000 deep on a 128 KiB stack. A job tries other damaged files every night, 300 to 30,000 times as many. |
 | Zero allocation | `tests/alloc.rs` counts allocations with a global allocator: with a reused `Scratch`, parsing a file, looking tensors up, reading tensor bytes and reading metadata allocate nothing; nor do validating and walking a graph or a training section with a reused scratch, reading a LoRA adapter, `dequantize`, a kernel writing to a tensor the caller holds, or running any of the PyTorch test models or an imported language model again at a size the session has run, exactly or on the fast paths, on one thread or three, writing text a token at a time, or encoding and decoding text with an `Encoder` and buffers that have grown once. |
 | Same bytes as the releases | `tests/compat.rs` reads every file of the compatibility corpus and checks it against its `expected.json`, runs its graphs, and requires the recorded results; rebuilds each file with this crate's writer and requires the same bytes; and re-encodes each metadata section to the same bytes. `tests/graph.rs` and `tests/training.rs` do so for the graph and training sections. `tests/quant.rs` decodes the conformance corpus and the GGUF golden vectors bit for bit, and compares digests of every dequantizer's output with those of the Go package. `tests/conformance.rs` runs the kernels on the corpus's cases for every primitive, and `tests/digests.rs` compares digests of 460 kernel results with those of the Go package. `tests/composites.rs` runs 269 calls of the standard library and requires the bits that Go's canonical bodies give (`testdata/composites.txt`), and `tests/interp.rs` runs the models exported from PyTorch and ONNX within the recorded tolerances of what those compute, and 300 random graphs against their ops one by one. `tests/tokenizer.rs` checks the ids llama.cpp gives for the GGUF test models, and digests of 11,000 random texts under 11 vocabularies with those of the Go package; `tests/inspect.rs` does so for the output of `mim-inspect`. `tests/import.rs` converts 8,000 damaged GGUF and safetensors files, 60 language models, 48 Hugging Face checkpoints and 115 ONNX models, plain and damaged, to the bytes the Go importers wrote or refuses them as those did; runs the ONNX ones within 1e-5 of ONNX Runtime; and runs a language model of each family, prompt and continuation, within 2e-5 of the float64 oracle that llama.cpp was compared with, also with several sequences in one cache. `tests/generate.rs` writes text with each, from code and with `mim-run`, and gets the oracle's tokens. `tests/export.rs` exports 151 files as GGUF and as ONNX to the bytes the Go exporters wrote, whose ONNX models ran in ONNX Runtime within 1e-6 of the reference kernels. |
 | No hang | No loop depends on a value from the file that has not been bounded first; rows a graph shares are budgeted, so checking one is linear in its size; the interpreter bounds the iterations of a loop and the memory of a session, and `run_until` stops a run, also inside a long step, at a deadline or when a flag is set; a worker thread waits only for the next step or the end of `with_threads`, and a session that finds the workers busy computes alone instead of waiting. Every wait for a server has a bound, also when it sends a byte at a time, and ends early at a deadline or when a flag is set; `tests/remote.rs` reads from servers that are silent, slow, endless or gone. |
@@ -228,20 +231,39 @@ one thread, writing to a buffer it is given:
 | sum of columns, f32 | 2.1 ms | 0.67 ms | 3.1× faster |
 
 `cargo bench --bench interp` and `go test -bench Models -run xxx ./interp`
-run the small models of `testdata/pytorch`. Go's canonical bodies and Rust
-give the same bits. Go's fast paths round differently, within the spec's
-tolerances, and use AVX assembly and 4 threads; Rust here is one thread, on
-the exact paths:
+run the small models of `testdata/pytorch`. Go's canonical bodies and Rust's
+exact paths give the same bits. The fast paths of both round differently,
+within the spec's tolerances. Go's use AVX assembly and 4 threads; Rust here
+is one thread:
 
-| model | Go, canonical | Go, fast paths | Rust | against canonical | against fast paths |
-| --- | ---: | ---: | ---: | --- | --- |
-| tiny-cnn | 114 ms | 0.48 ms | 1.24 ms | 92× faster | 2.6× slower |
-| tiny-gpt | 98 ms | 7.5 ms | 0.25 ms | 380× faster | 29× faster |
-| tiny-llama | 15.9 ms | 0.061 ms | 0.073 ms | 220× faster | 1.2× slower |
-| tiny-llama-kv | 19.3 ms | 0.106 ms | 0.083 ms | 230× faster | 1.3× faster |
-| audio | 9.0 ms | 2.3 ms | 0.048 ms | 180× faster | 48× faster |
+| model | Go, canonical | Rust, exact | | Go, fast paths | Rust, fast paths | |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| tiny-cnn | 114 ms | 1.24 ms | 92× faster | 0.48 ms | 0.12 ms | 4.0× faster |
+| tiny-gpt | 98 ms | 0.25 ms | 380× faster | 7.5 ms | 0.18 ms | 42× faster |
+| tiny-llama | 15.9 ms | 0.073 ms | 220× faster | 0.061 ms | 0.042 ms | 1.5× faster |
+| tiny-llama-kv | 19.3 ms | 0.083 ms | 230× faster | 0.106 ms | 0.046 ms | 2.3× faster |
+| audio | 9.0 ms | 0.048 ms | 180× faster | 2.3 ms | 0.029 ms | 79× faster |
 
 Go allocates 35 to 1,892 times a run on its fast paths, and Rust not at all.
+
+`cargo bench --bench pictures` times convolutional networks: one in the shape
+of ResNet-18 with random weights, at 224×224, which it writes to an ONNX file
+for other programs to read, and the small CNN of `testdata/onnx`, at 16×16.
+These are the same two files in ONNX Runtime 1.32, Go and Rust, one after the
+other in a new order each time; medians, in milliseconds:
+
+| model | threads | ONNX Runtime | Go | Rust | against ONNX Runtime | against Go |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| ResNet-18 | 1 | 28.7 | 52.0 | 42.3 | 1.5× slower | 1.2× faster |
+| ResNet-18 | 4 | 8.4 | 16.8 | 12.7 | 1.5× slower | 1.3× faster |
+| ResNet-18, first run | 4 | 11.5 | 99.2 | 20.9 | 1.8× slower | 4.7× faster |
+| small CNN | 1 | 0.024 | 0.009 | 0.030 | 1.3× slower | 3.3× slower |
+| small CNN, batch of 8 | 1 | 0.090 | 0.058 | 0.186 | 2.1× slower | 3.2× slower |
+
+The largest output of the ResNet is 30, and Rust and ONNX Runtime differ by at
+most 0.000015. ONNX Runtime is ahead on both. Go is on the small one, which is
+mostly sigmoids and the like: Rust still computes those from their primitives.
+Before the fast paths, the ResNet took this crate 5,100 ms on one core.
 
 `cargo bench --bench generate` makes a Llama with a key-value cache
 (4 layers of width 1024, 61 M weights), and times reading a prompt of 32
