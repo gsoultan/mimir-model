@@ -7,15 +7,24 @@
 )]
 #![allow(dead_code)]
 
+pub mod compat;
 pub mod graphs;
 
 use mim::{DType, Writer, LARGE_TENSOR_THRESHOLD};
+
+/// How many times as long to try damaged files, from the variable `MIM_FUZZ`,
+/// and what to change a seed by so that another number tries other files.
+pub fn fuzz() -> (usize, u64) {
+    let times = std::env::var("MIM_FUZZ").map_or(1, |v| v.parse().unwrap());
+    (times, times as u64 - 1)
+}
 
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// The same file as the Go tests' `sampleWriter`.
+/// A file with a tensor of every kind: plain, scalar, empty, large, in
+/// blocks.
 pub fn sample() -> Vec<u8> {
     let w1 = f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let bias = f32_bytes(&[7.0, 8.0, 9.0]);

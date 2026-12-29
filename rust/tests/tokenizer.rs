@@ -1,6 +1,6 @@
 //! The tokenizers against llama.cpp's ids, recorded in the expected.json of
-//! the GGUF test models, and against Go's on random texts:
-//! tokenizer/digest_test.go makes the same texts.
+//! the GGUF test models, and against the digests that the Go package had of the
+//! ids of random texts.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,7 +28,7 @@ impl Rand {
     }
 }
 
-/// As strings.ToValidUTF8(s, "?") in Go: a run of invalid bytes is one "?".
+/// A run of invalid bytes is one "?".
 fn valid(b: &[u8]) -> String {
     let mut s = String::new();
     let mut bad = false;
@@ -45,7 +45,6 @@ fn valid(b: &[u8]) -> String {
     s
 }
 
-/// As digestBlocks in Go.
 const BLOCKS: [(u32, u32); 16] = [
     (0x80, 0x378),
     (0x3a3, 0x530),
@@ -65,7 +64,6 @@ const BLOCKS: [(u32, u32); 16] = [
     (0x1f300, 0x1f6d8),
 ];
 
-/// As digestText in Go.
 fn text(r: &mut Rand, tok: &Tokenizer<'_>, n: usize) -> String {
     let spaces = [
         " ", "  ", "\n", "\r\n", "\t", "\u{a0}", "\u{3000}", "\u{2581}", " \n ", "'s", "'LL", "'Ve",
@@ -219,13 +217,14 @@ fn bad_vocabularies_are_refused() {
 /// panics.
 #[test]
 fn random_vocabularies_do_no_harm() {
-    let mut r = Rand(0x9E37_79B9_7F4A_7C15);
+    let (times, other) = common::fuzz();
+    let mut r = Rand(0x9E37_79B9_7F4A_7C15 ^ other);
     let bits = [
         "a", "b", "é", "Ġ", "\u{2581}", "<0x4", ">", "1", " ", "", "'", "日", "\u{100}",
     ];
     let mut made = 0;
     let mut encoder = Encoder::new();
-    for round in 0..3000 {
+    for round in 0..3000 * times {
         let mut string = |most: usize| -> String {
             (0..r.next(most + 1))
                 .map(|_| bits[r.next(bits.len())])

@@ -18,7 +18,7 @@ fn pair(a: &str, b: &str) -> (String, String) {
     (a.into(), b.into())
 }
 
-/// The state of the Go tests' sampleTraining.
+/// The state of an optimizer.
 fn sample() -> TrainingBuf {
     let hyper = |name: &str, group, value| HyperBuf {
         name: name.into(),
@@ -198,7 +198,7 @@ fn repeated_strings_are_the_same_name() {
 }
 
 #[test]
-fn broken_input_gives_an_error_never_a_panic() {
+fn damaged_sections_do_no_harm() {
     let good = sample().encode().unwrap();
     let mut scratch = TrainingScratch::new();
     let mut accepted = 0;
@@ -213,6 +213,10 @@ fn broken_input_gives_an_error_never_a_panic() {
         }
         Err(e) => assert_eq!(e.code(), Code::BadTraining),
     };
+    // An input that a fuzzer kept.
+    check(include_bytes!(
+        "../../testdata/training/found-by-fuzzing.bin"
+    ));
     for n in 0..good.len() {
         check(&good[..n]);
         for v in [0, 1, 0x7f, 0x80, 0xff, good[n] ^ 1, good[n].wrapping_add(1)] {
@@ -221,14 +225,15 @@ fn broken_input_gives_an_error_never_a_panic() {
             check(&b);
         }
     }
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let (times, other) = common::fuzz();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ other;
     let mut next = || {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         x
     };
-    for _ in 0..40_000 {
+    for _ in 0..40_000 * times {
         let mut b = good.clone();
         for _ in 0..1 + next() % 4 {
             let r = next();
@@ -312,7 +317,7 @@ fn compatibility_corpus() {
         );
     }
 
-    // Encoding it again gives the bytes the Go writer wrote.
+    // Encoding it again gives the same bytes.
     let s = f.section(SectionKind::TRAINING).unwrap();
     assert!(t.to_buf().encode().unwrap() == f.section_bytes(&s));
 }

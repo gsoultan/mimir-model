@@ -1,5 +1,5 @@
-//! mim-inspect prints what the Go tool prints: cmd/mim-inspect/main_test.go
-//! checks the same digests, in testdata/inspect.txt.
+//! mim-inspect prints what the Go tool printed: testdata/inspect.txt has the
+//! digests.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

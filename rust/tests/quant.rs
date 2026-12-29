@@ -485,9 +485,7 @@ fn parallel_matches_serial() {
 
 /// The SHA-256 of what `dequantize` makes of 4096 blocks of pseudo-random
 /// bytes, per dtype, with every NaN written as 0x7FC00000. The Go package's
-/// `TestDequantizeDigests` (quant_digest_test.go) holds the same table, so
-/// the two decoders are checked against each other on far more input than
-/// the golden vectors cover.
+/// decoders gave the same, on far more input than the golden vectors cover.
 const DEQUANTIZE_DIGESTS: [(&str, &str); 21] = [
     (
         "f32",

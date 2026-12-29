@@ -7,6 +7,8 @@
     clippy::indexing_slicing
 )]
 
+mod common;
+
 use mim::metadata::{keys, MAX_KEY_LEN};
 use mim::{Code, Metadata, MetadataView, Value, ValueRef};
 
@@ -123,4 +125,50 @@ fn malformed_sections_are_rejected() {
     let mut legacy = base.clone();
     legacy[..4].copy_from_slice(b"MMFM");
     MetadataView::parse(&legacy).unwrap();
+}
+
+/// A damaged section is refused, or can be read to the end.
+#[test]
+fn damaged_sections_do_no_harm() {
+    let good = sample().encode().unwrap();
+    let mut accepted = 0;
+    let mut check = |b: &[u8]| {
+        if let Ok(v) = MetadataView::parse(b) {
+            let owned = v.to_owned();
+            let again = owned.encode().unwrap();
+            let again = MetadataView::parse(&again).unwrap().to_owned();
+            assert_eq!(format!("{again:?}"), format!("{owned:?}"));
+            accepted += 1;
+        }
+    };
+    for n in 0..good.len() {
+        check(&good[..n]);
+        for v in [0, 1, 0x7f, 0x80, 0xff, good[n] ^ 1, good[n].wrapping_add(1)] {
+            let mut b = good.clone();
+            b[n] = v;
+            check(&b);
+        }
+    }
+    let (times, other) = common::fuzz();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ other;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x >> 8
+    };
+    for _ in 0..40_000 * times {
+        let mut b = good.clone();
+        for _ in 0..1 + next() % 4 {
+            let i = next() as usize % (b.len() / 4) * 4;
+            let v = match next() % 3 {
+                0 => next() as u32,
+                1 => (next() % 20) as u32,
+                _ => 1 << (next() % 32),
+            };
+            b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        check(&b);
+    }
+    assert!(accepted > 1000, "{accepted}");
 }

@@ -1,6 +1,5 @@
-//! Runs `mim-import` and `mim-export` on files of `testdata`. That what they
-//! write is what the Go tools write is checked in `import.rs` and
-//! `export.rs`, on the library.
+//! Runs `mim-import`, `mim-export` and `mim-bench` on files of `testdata`. That what they
+//! write is right is checked in `import.rs` and `export.rs`, on the library.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -231,4 +230,67 @@ fn exports_files() {
         assert!(text(&out).1.contains(want), "{args:?}: {out:?}");
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+}
+
+/// An input that is mapped gives the same file as one that is read.
+#[test]
+fn converts_mapped_files() {
+    let dir = folder("converts_mapped_files");
+    for (from, name) in [
+        ("llama/tiny-q4km.gguf", "llama.gguf"),
+        ("import/tiny.safetensors", "tiny.safetensors"),
+        ("onnx/tiny-cnn.onnx", "cnn.onnx"),
+    ] {
+        std::fs::copy(format!("{ROOT}{from}"), dir.join(name)).unwrap();
+        for (out, more) in [("read.mim", "-mmap=false"), ("mapped.mim", "-mmap")] {
+            let out = import(&dir, &[more, "-o", out, name]);
+            assert!(out.status.success(), "{out:?}");
+        }
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        assert!(read("read.mim") == read("mapped.mim"), "{name}");
+    }
+}
+
+#[test]
+fn bench_measures_every_format() {
+    let bench = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mim-bench"));
+        c.current_dir(ROOT).args(args).output().unwrap()
+    };
+    let files = [
+        ("import/tiny.gguf", "| gguf |"),
+        ("import/tiny.safetensors", "| safetensors |"),
+        ("compat/0.2-0.1/dtypes.mim", "| mim |"),
+        ("onnx/tiny-cnn.mim", "| mim + graph |"),
+    ];
+    let names = files.map(|(name, _)| name);
+    let out = bench(&[&["-runs", "2"], &names[..]].concat());
+    let (table, _) = text(&out);
+    assert!(out.status.success(), "{out:?}");
+    assert!(table.starts_with("median of 2 runs, warm file"), "{table}");
+    let rows: Vec<&str> = table.lines().skip(4).collect();
+    assert_eq!(rows.len(), files.len(), "{table}");
+    for (row, (name, format)) in rows.iter().zip(files) {
+        let name = name.rsplit('/').next().unwrap();
+        assert!(row.starts_with(&format!("| {name} {format}")), "{row}");
+        assert_eq!(row.matches('|').count(), 9, "{row}");
+        assert_eq!(row.contains("unknown"), !cfg!(target_os = "linux"), "{row}");
+    }
+    if cfg!(target_os = "linux") {
+        let out = bench(&["--cold", "-runs=1", "onnx/tiny-cnn.mim"]);
+        assert!(text(&out).0.contains("1 runs, cold file"), "{out:?}");
+    }
+    for (args, code, want) in [
+        (&[][..], 2, "no file"),
+        (&["-runs"], 2, "needs a value"),
+        (&["-runs", "0", "a"], 2, "want a number of 1 or more"),
+        (&["-what", "a"], 2, "unknown flag -what"),
+        (&["none.mim"], 1, "mim-bench: none.mim: "),
+        (&["onnx/cases.txt"], 1, "mim-bench: onnx/cases.txt: "),
+        (&["-h"], 0, "usage"),
+    ] {
+        let out = bench(args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        assert!(text(&out).1.contains(want), "{args:?}: {out:?}");
+    }
 }

@@ -1,6 +1,6 @@
-//! Checks the exporters against the Go ones: export/digest_test.go writes
-//! the digests in `testdata/export/digests.txt`, and runs what it exports
-//! with ONNX Runtime.
+//! Checks the exporters against the Go ones, which wrote the digests in
+//! `testdata/export/digests.txt`. ONNX Runtime ran those files, and gave the
+//! results of the reference kernels.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -149,7 +149,8 @@ fn refusals() {
 /// panics or takes long.
 #[test]
 fn damaged_files_do_no_harm() {
-    let mut r = 0x9e37_79b9_7f4a_7c15u64;
+    let (times, other) = common::fuzz();
+    let mut r = 0x9e37_79b9_7f4a_7c15u64 ^ other;
     let mut next = |n: usize| {
         r ^= r << 13;
         r ^= r >> 7;
@@ -170,7 +171,7 @@ fn damaged_files_do_no_harm() {
             .filter(|s| s.kind != mim::SectionKind::WEIGHTS && s.length > 0)
             .map(|s| (s.offset as usize, s.length as usize))
             .collect();
-        for _ in 0..200 {
+        for _ in 0..200 * times {
             let mut b = bytes.clone();
             for _ in 0..1 + next(3) {
                 let (at, len) = ranges[next(ranges.len())];

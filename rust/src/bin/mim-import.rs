@@ -1,8 +1,7 @@
-//! Converts GGUF, safetensors and ONNX files into `.mim`, as the Go tool
-//! of the same name does, to the same bytes:
+//! Converts GGUF, safetensors and ONNX files into `.mim`:
 //!
 //! ```text
-//! mim-import [-o out.mim] [-bench] [-nohash] input.gguf
+//! mim-import [-o out.mim] [-bench] [-nohash] [-mmap] input.gguf
 //! mim-import model.onnx
 //! mim-import -graph [-ctx 2048] [-a8=false] [-kv f32] [-slots 1] tinyllama.gguf
 //! mim-import -o model.mim model-00001-of-00002.safetensors model-00002-of-00002.safetensors
@@ -12,6 +11,9 @@
 //!
 //! A safetensors checkpoint with a `config.json` beside it is described
 //! with that and the other files Hugging Face Transformers keeps there.
+//!
+//! `-mmap` converts without first reading the input into memory, which
+//! `mim::map` explains.
 
 use mim::import::{
     build_llama, from_hugging_face, merge, parse, parse_onnx, Format, HfFiles, LlamaOptions,
@@ -20,11 +22,12 @@ use mim::import::{
 use mim::{File, Value};
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: mim-import [-o out.mim] [-bench] [-nohash] input...
+const USAGE: &str = "usage: mim-import [-o out.mim] [-bench] [-nohash] [-mmap] input...
   -a8
     \twith -graph, let runtimes round activations to 8 bits in quantized matrix products (default true)
   -bench
@@ -35,6 +38,8 @@ const USAGE: &str = "usage: mim-import [-o out.mim] [-bench] [-nohash] input...
     \tbuild a runnable graph (GGUF or Hugging Face llama, qwen2, qwen3, gemma2, gemma3 or phi3)
   -kv string
     \twith -graph, the key-value cache dtype: f16 or f32 (default f16)
+  -mmap
+    \tdo not hold the inputs in memory; nobody may change them meanwhile
   -nohash
     \tdo not write section hashes
   -o string
@@ -50,6 +55,7 @@ struct Options {
     bench: bool,
     hash: bool,
     graph: bool,
+    mmap: bool,
     llama: LlamaOptions,
     inputs: Vec<PathBuf>,
 }
@@ -75,15 +81,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the arguments as Go's tools take them: flags first, with one dash
-/// or two, and a value after `=` or, but for a boolean's, as the next
-/// argument. `None` asks for help.
+/// Reads the arguments: flags first, with one dash or two, and a value after
+/// `=` or, but for a boolean's, as the next argument. `None` asks for help.
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let mut o = Options {
         out: None,
         bench: false,
         hash: true,
         graph: false,
+        mmap: false,
         llama: LlamaOptions {
             a8: true,
             f16_cache: true,
@@ -111,6 +117,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
             "bench" => o.bench = truth(name, value)?,
             "nohash" => o.hash = !truth(name, value)?,
             "graph" => o.graph = truth(name, value)?,
+            "mmap" => o.mmap = truth(name, value)?,
             "a8" => o.llama.a8 = truth(name, value)?,
             "o" | "ctx" | "slots" | "kv" => {
                 let Some(value) = value.or_else(|| args.next()) else {
@@ -160,8 +167,29 @@ fn source<'a>(path: &Path, b: &'a [u8]) -> Result<Source<'a>> {
     s.map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-fn load(path: &Path) -> Result<Vec<u8>> {
-    mim::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+/// A file, read or mapped into memory.
+enum Bytes {
+    Read(Vec<u8>),
+    Mapped(mim::Mapped),
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Read(b) => b,
+            Bytes::Mapped(b) => b,
+        }
+    }
+}
+
+fn load(path: &Path, mmap: bool) -> Result<Bytes> {
+    let b = match mmap {
+        true => mim::map(path).map(Bytes::Mapped),
+        false => mim::read(path).map(Bytes::Read),
+    };
+    b.map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 fn default_output(input: &Path) -> PathBuf {
@@ -183,7 +211,8 @@ fn run(o: &Options) -> Result<()> {
         return Err("no input".into());
     };
     let out = o.out.clone().unwrap_or_else(|| default_output(first));
-    let files: Vec<Vec<u8>> = o.inputs.iter().map(|p| load(p)).collect::<Result<_>>()?;
+    let files = o.inputs.iter().map(|p| load(p, o.mmap));
+    let files: Vec<Bytes> = files.collect::<Result<_>>()?;
     let each = o.inputs.iter().zip(&files);
     let sources: Vec<Source<'_>> = each.map(|(p, b)| source(p, b)).collect::<Result<_>>()?;
     let mut s = merge(sources)?;
@@ -237,7 +266,7 @@ fn run(o: &Options) -> Result<()> {
     if !o.bench {
         return Ok(());
     }
-    let input: usize = files.iter().map(Vec::len).sum();
+    let input: usize = files.iter().map(|b| b.len()).sum();
     let format = s.format.name();
     drop(s);
     drop(files);
@@ -247,7 +276,7 @@ fn run(o: &Options) -> Result<()> {
     let start = Instant::now();
     let mut before = 0;
     for p in &o.inputs {
-        let b = load(p)?;
+        let b = load(p, o.mmap)?;
         for t in &source(p, &b)?.tensors {
             before ^= touch(&t.data);
         }
@@ -255,7 +284,7 @@ fn run(o: &Options) -> Result<()> {
     let input_time = start.elapsed();
     let start = Instant::now();
     let mut after = 0;
-    let b = load(&out)?;
+    let b = load(&out, o.mmap)?;
     let f = File::parse(&b)?;
     for t in f.tensors() {
         after ^= touch(f.tensor_data(&t));

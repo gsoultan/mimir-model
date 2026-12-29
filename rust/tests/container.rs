@@ -344,7 +344,7 @@ fn write_file_is_atomic_and_readable() {
 /// file, plus random ones: the reader returns a coded error or a file whose
 /// accessors all work. It never panics.
 #[test]
-fn mutations_never_panic() {
+fn damaged_files_do_no_harm() {
     let base = {
         // A small file with a metadata section, so the walk is quick.
         let mut md = mim::Metadata::new();
@@ -390,14 +390,15 @@ fn mutations_never_panic() {
             }
         }
     }
-    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let (times, other) = common::fuzz();
+    let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ other;
     let mut next = || {
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
         s
     };
-    for _ in 0..20_000 {
+    for _ in 0..20_000 * times {
         let mut b = base.clone();
         for _ in 0..1 + next() % 4 {
             let i = (next() % head as u64) as usize;
