@@ -3,17 +3,19 @@
 //! plain Rust otherwise.
 //!
 //! With `sha256_hw.rs` and `map.rs` this is the only module of the crate that
-//! contains `unsafe`. Nearly all of it is calls to instructions that the
-//! build target does not promise, which is sound exactly when the CPU has
-//! them. The types of `x86` that are [`Simd`] are proof of that: only
-//! [`Level::run`] makes them, for a level that [`Level::detect`] found by
-//! asking the CPU. The rest is in two places. `x86::turned` turns
-//! squares of numbers through pointers, which its callers make of arrays of
-//! the right size. And `amx` multiplies tiles, by assembly, as Rust has no
-//! stable functions for that yet; the system has to allow it, so it is asked
-//! once. No function that other modules can call takes a pointer or reads
-//! memory other than through a reference to an array of the right size. The
-//! loops that use these vectors are ordinary safe Rust.
+//! contains `unsafe`; `simd/arm.rs` is the part of it for Arm. Nearly all of
+//! it is calls to instructions that the build target does not promise, which
+//! is sound exactly when the CPU has them. The types of `x86` and `arm` that
+//! are [`Simd`] are proof of that: only [`Level::run`] makes them, for a
+//! level that [`Level::detect`] found by asking the CPU. The rest is in two
+//! places. The functions called `turned` turn squares of numbers through
+//! pointers, which their callers make of arrays of the right size. And `amx`
+//! multiplies tiles, by assembly, as Rust has no stable functions for that
+//! yet; the system has to allow it, so it is asked once. (Three of Arm's
+//! instructions are written in assembly for the same reason; they only
+//! compute with registers.) No function that other modules can call takes a
+//! pointer or reads memory other than through a reference to an array of the
+//! right size. The loops that use these vectors are ordinary safe Rust.
 //!
 //! Each operation is defined exactly, rounding included, so every
 //! implementation gives the same bits (the tests compare them), and a model
@@ -34,6 +36,9 @@ pub(crate) type Square = [[[u8; 4]; 16]; 16];
 #[derive(Clone, Debug, Default)]
 #[repr(C, align(4096))]
 pub(crate) struct Group(pub(crate) [[[[[u8; 32]; 2]; 4]; 4]; 4]);
+
+/// 256 weights of a row, and what to multiply each 16 by.
+pub(crate) type Scaled<'a> = (&'a [[[u8; 4]; 4]; 16], &'a [i16; 16]);
 
 /// What goes with a [`Group`].
 #[derive(Clone, Debug)]
@@ -180,6 +185,9 @@ pub(crate) trait Simd: Copy + Floats<<Self as Simd>::F> + Floats<<Self as Simd>:
     type W: Copy;
     /// 8 or 16.
     const WIDTH: usize;
+    /// Whether products of bytes take negative weights too. If so, it saves
+    /// taking weights for more than they are.
+    const SIGNED: bool = false;
 
     fn bytes(self, x: &[u8; 32]) -> Self::B;
     /// The low 4 bits of each of 16 bytes, and then the high ones, less 8.
@@ -205,8 +213,9 @@ pub(crate) trait Simd: Copy + Floats<<Self as Simd>::F> + Floats<<Self as Simd>:
     fn add_dot_by(self, sums: Self::II, w: Self::BB, x: Self::BB, by: &[i16; 4]) -> Self::II;
     /// The same for those who only need the sum of all lanes: any lane may
     /// get any of the products. With x comes the sum of each 16 of its bytes.
+    /// If `SMALL`, the first two factors are the same, and the last two.
     #[inline(always)]
-    fn add_all_by(
+    fn add_all_by<const SMALL: bool>(
         self,
         sums: Self::II,
         w: Self::BB,
@@ -254,12 +263,15 @@ pub(crate) trait Simd: Copy + Floats<<Self as Simd>::F> + Floats<<Self as Simd>:
     /// `HIGH`, bits 4 and 5, and 6 and 7.
     fn sixes<const HIGH: bool>(self, low: &[[u8; 32]; 2], high: &[u8; 32]) -> Self::BB;
     fn put_pair(self, x: Self::BB, to: &mut [[u8; 32]; 2]);
+    /// `by` less for each byte.
+    fn less(self, x: Self::BB, by: u8) -> Self::BB;
     /// Adds the products of R rows of 16 weights with 16 rows of 16
     /// activations, times a factor for each row of weights, to its sums, of
     /// which there is one for each row of activations.
     ///
-    /// The weights are at most 63, or 15 if `SMALL`, and the activations
-    /// i8s. `x` has 4 of each of their rows, and then the next 4.
+    /// The weights are from 0 to 63, or to 15 if `SMALL`, or any i8s of at
+    /// most 32 if they are `SIGNED`. The activations are i8s. `x` has 4 of
+    /// each of their rows, and then the next 4.
     fn add_products<const R: usize, const SMALL: bool>(
         self,
         sums: &mut [Self::II; R],
@@ -267,6 +279,27 @@ pub(crate) trait Simd: Copy + Floats<<Self as Simd>::F> + Floats<<Self as Simd>:
         by: [i16; R],
         x: &[[[u8; 32]; 2]; 4],
     );
+    /// What [`Simd::add_products`] adds to 0 for all of a [`Group`] and R
+    /// rows of 256 weights, with a factor for each 16 of them. If `SMALL`,
+    /// the factors of each 32 are the same.
+    #[inline(always)]
+    fn block_products<const R: usize, const SMALL: bool>(
+        self,
+        w: [Scaled<'_>; R],
+        x: &Group,
+    ) -> [Self::II; R] {
+        let mut sums = [self.pair_of_ints(); R];
+        let (mut now, mut by) = ([&[[0; 4]; 4]; R], [0; R]);
+        for (i, x) in x.0.as_flattened().iter().enumerate() {
+            for ((now, by), (w, factors)) in now.iter_mut().zip(&mut by).zip(w) {
+                if let (Some(w), Some(factor)) = (w.get(i), factors.get(i)) {
+                    (*now, *by) = (w, *factor);
+                }
+            }
+            self.add_products::<R, SMALL>(&mut sums, now, by, x);
+        }
+        sums
+    }
     fn ints(self, x: Self::II) -> [i32; 16];
     /// Two little-endian f16s.
     fn two_halves(self, x: [u8; 4]) -> [f32; 2];
@@ -336,6 +369,8 @@ enum Kind {
     /// The same, and tiles.
     #[cfg(target_arch = "x86_64")]
     Amx(Tiles),
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Neon,
 }
 
 /// Work that runs on whichever vectors the CPU has. `run` must be
@@ -362,6 +397,12 @@ impl Level {
                 }
                 return Level(Kind::Avx2);
             }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            return Level(Kind::Neon);
         }
         Level(Kind::Plain)
     }
@@ -414,6 +455,11 @@ impl Level {
             // SAFETY: `with_tiles` makes this kind of the one above.
             #[allow(unsafe_code)]
             Kind::Amx(tiles) => unsafe { x86::run_512(job, Some(tiles)) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            // SAFETY: this kind is made only by `detect`, which has found
+            // the features `arm::run` is compiled for on this CPU.
+            #[allow(unsafe_code)]
+            Kind::Neon => unsafe { arm::run(job) },
         }
     }
 }
@@ -586,7 +632,7 @@ impl Simd for Plain {
     /// CPU has it, as Arm's do, but only if either number may be negative as
     /// far as they can tell. So the weights are taken for 32 less.
     #[inline(always)]
-    fn add_all_by(
+    fn add_all_by<const SMALL: bool>(
         self,
         mut sums: [[i32; 8]; 2],
         w: [[u8; 32]; 2],
@@ -745,6 +791,11 @@ impl Simd for Plain {
     }
 
     #[inline(always)]
+    fn less(self, x: [[u8; 32]; 2], by: u8) -> [[u8; 32]; 2] {
+        x.map(|x| x.map(|x| x.wrapping_sub(by)))
+    }
+
+    #[inline(always)]
     fn add_products<const R: usize, const SMALL: bool>(
         self,
         sums: &mut [[[i32; 8]; 2]; R],
@@ -894,6 +945,10 @@ fn fused(a: f32, b: f32, c: f32) -> f32 {
     let step = sign(e) * sign(s) * i64::from(bits & 1 == 0);
     f64::from_bits(bits.wrapping_add_signed(step)) as f32
 }
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+mod arm;
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
@@ -1229,6 +1284,14 @@ mod x86 {
             for (x, to) in x.into_iter().zip(to) {
                 cpu!(_mm256_storeu_si256(to.as_mut_ptr().cast(), x));
             }
+        }
+
+        #[inline(always)]
+        fn less(self, [a, b]: [__m256i; 2], by: u8) -> [__m256i; 2] {
+            cpu!({
+                let by = _mm256_set1_epi8(by as i8);
+                [_mm256_sub_epi8(a, by), _mm256_sub_epi8(b, by)]
+            })
         }
 
         #[inline(always)]
@@ -1846,6 +1909,11 @@ mod x86 {
         #[inline(always)]
         fn put_pair(self, x: __m512i, to: &mut [[u8; 32]; 2]) {
             cpu_512!(_mm512_storeu_si512(to.as_mut_ptr().cast(), x))
+        }
+
+        #[inline(always)]
+        fn less(self, x: __m512i, by: u8) -> __m512i {
+            cpu_512!(_mm512_sub_epi8(x, _mm512_set1_epi8(by as i8)))
         }
 
         #[inline(always)]
@@ -2504,10 +2572,13 @@ mod tests {
             let by = [1, 2, -3, 4];
             let sum = |x: &[u8]| x.iter().map(|x| i16::from(*x as i8)).sum();
             let [low, high] = [sum(&self.x[..16]), sum(&self.x[16..])];
-            let all = s.add_all_by(sums, w2, (x2, &[low, high, low, high]), &by);
+            let all = s.add_all_by::<false>(sums, w2, (x2, &[low, high, low, high]), &by);
             let sums = s.add_dot_by(sums, w2, x2, &by);
             let total = |x: S::II| s.ints(x).iter().sum::<i32>();
             assert_eq!(total(all), total(sums));
+            let (none, by) = (s.pair_of_ints(), [5, 5, -6, -6]);
+            let all = s.add_all_by::<true>(none, w2, (x2, &[low, high, low, high]), &by);
+            assert_eq!(total(all), total(s.add_dot_by(none, w2, x2, &by)));
             let [low, high] = s.halves(sums);
             vec![
                 bits(s.add(a, b)),
@@ -2897,13 +2968,14 @@ mod tests {
     }
 
     impl Job for Unpack<'_> {
-        type Out = [[[u8; 32]; 2]; 3];
+        type Out = [[[u8; 32]; 2]; 4];
         #[inline(always)]
         fn run<S: Simd>(self, s: S) -> Self::Out {
-            let mut all = [[[0; 32]; 2]; 3];
+            let mut all = [[[0; 32]; 2]; 4];
             s.put_pair(s.split(self.x), &mut all[0]);
             s.put_pair(s.sixes::<false>(self.low, self.x), &mut all[1]);
             s.put_pair(s.sixes::<true>(self.low, self.x), &mut all[2]);
+            s.put_pair(s.less(s.pair(self.low), 32), &mut all[3]);
             all
         }
     }
@@ -2920,7 +2992,8 @@ mod tests {
                 let all = level.run(Unpack { x: &x, low: &low });
                 for i in 0..64 {
                     let (half_of, j) = (i / 32, i % 32);
-                    let mut want = [half(x[j], half_of == 1), 0, 0];
+                    let less = low[half_of][j].wrapping_sub(32);
+                    let mut want = [half(x[j], half_of == 1), 0, 0, less];
                     for (high, want) in [false, true].into_iter().zip(&mut want[1..]) {
                         let two = x[j] >> (2 * half_of + 4 * usize::from(high)) & 3;
                         *want = half(low[half_of][j], high) | two << 4;
@@ -3059,6 +3132,98 @@ mod tests {
                 });
                 assert_eq!(got, want, "{level:?}, case {case}");
             }
+        }
+    }
+
+    /// Products of a whole block. In `small`, weights are at most 15 and
+    /// each two factors are the same.
+    struct Blocks<'a> {
+        w: [Scaled<'a>; 3],
+        small: [Scaled<'a>; 3],
+        x: &'a Group,
+    }
+
+    impl Job for Blocks<'_> {
+        type Out = [[[i32; 16]; 3]; 2];
+        #[inline(always)]
+        fn run<S: Simd>(self, s: S) -> Self::Out {
+            let w = s.block_products::<3, false>(self.w, self.x);
+            let small = s.block_products::<3, true>(self.small, self.x);
+            [w, small].map(|n| n.map(|n| s.ints(n)))
+        }
+    }
+
+    #[test]
+    fn blocks_multiply() {
+        let mut r = Rand(0x4242_0101_BABA_7E7E);
+        for case in 0..400 {
+            let mut group = Group::default();
+            let x = group.0.as_flattened_mut().as_flattened_mut();
+            let x = x.as_flattened_mut().as_flattened_mut();
+            r.fill(x);
+            for x in x {
+                // Never -128; in some cases as large as they come.
+                *x = match (*x, case % 8) {
+                    (_, 0) => 127,
+                    (_, 1) | (128, _) => 129,
+                    (x, _) => x,
+                };
+            }
+            let mut w = [([[[0; 4]; 4]; 16], [0; 16]); 3];
+            for (w, by) in &mut w {
+                r.fill(w.as_flattened_mut().as_flattened_mut());
+                *by = by.map(|_: i16| (r.next() % 256) as i16 - 128);
+                if case % 16 < 2 {
+                    w.as_flattened_mut().as_flattened_mut().fill(63);
+                    by.fill(-128);
+                }
+                *w = w.map(|w| w.map(|w| w.map(|w| w & 63)));
+            }
+            let mut small = w;
+            for (w, by) in &mut small {
+                *w = w.map(|w| w.map(|w| w.map(|w| w & 15)));
+                *by = std::array::from_fn(|i| by[i / 2 * 2] & 63);
+            }
+            for level in Level::all() {
+                // They may be less than they are, and then have a sign.
+                let negative = level.run(Signed) && case % 2 == 0;
+                let mut w = w;
+                if negative {
+                    for (w, _) in &mut w {
+                        *w = w.map(|w| w.map(|w| w.map(|w| w.wrapping_sub(32))));
+                    }
+                }
+                let got = level.run(Blocks {
+                    w: w.each_ref().map(|(w, by)| (w, by)),
+                    small: small.each_ref().map(|(w, by)| (w, by)),
+                    x: &group,
+                });
+                let want = [w, small].map(|w| {
+                    w.map(|(w, by)| {
+                        std::array::from_fn(|row| {
+                            let one = |i: usize| {
+                                let x = group.0[i / 64][i / 16 % 4][i / 4 % 4];
+                                let x = i32::from(x[row / 8][row % 8 * 4 + i % 4] as i8);
+                                let w = i32::from(w[i / 16][i / 4 % 4][i % 4] as i8);
+                                w * x * i32::from(by[i / 16])
+                            };
+                            (0..256).map(one).sum()
+                        })
+                    })
+                });
+                assert_eq!(got, want, "{level:?}, case {case}");
+            }
+        }
+    }
+
+    /// Whether products take negative weights.
+    struct Signed;
+
+    impl Job for Signed {
+        type Out = bool;
+        #[inline(always)]
+        fn run<S: Simd>(self, _: S) -> bool {
+            S::SIGNED
         }
     }
 

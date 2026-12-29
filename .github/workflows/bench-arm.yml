@@ -9,6 +9,7 @@ on:
     paths:
       - ".github/workflows/bench-arm.yml"
       - "rust/src/simd.rs"
+      - "rust/src/simd/**"
 
 permissions:
   contents: read

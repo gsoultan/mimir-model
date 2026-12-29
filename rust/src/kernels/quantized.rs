@@ -16,7 +16,9 @@
 use super::composite::sized;
 use super::fast::{arrays, dot, dot_exact};
 use crate::error::Result;
-use crate::simd::{Factors, Group, Job, Last, Level, Margin, Planes, Ready, Simd, Sums, Tile};
+use crate::simd::{
+    Factors, Group, Job, Last, Level, Margin, Planes, Ready, Scaled, Simd, Sums, Tile,
+};
 use crate::DType;
 
 /// Rows that are multiplied together.
@@ -336,14 +338,8 @@ trait Weights {
     const BYTES: usize;
     /// Unpacks a block for `add`.
     fn unpack<S: Simd>(s: S, w: &[u8], to: &mut Strip);
-    /// [`Simd::add_products`] for weights as large as these.
-    fn add<S: Simd>(
-        s: S,
-        n: &mut [S::II; 4],
-        w: [&[[u8; 4]; 4]; 4],
-        by: [i16; 4],
-        x: &[[[u8; 32]; 2]; 4],
-    );
+    /// [`Simd::block_products`] for weights as large as these.
+    fn products<S: Simd>(s: S, w: [Scaled<'_>; 4], x: &Group) -> [S::II; 4];
     /// `n` and `m`, once `n` has the sums of the products.
     fn end<S: Simd>(s: S, n: S::II, w: &Strip, x: &Margin) -> [S::II; 2];
     /// Unpacks a block of row `row` for tiles.
@@ -389,14 +385,8 @@ impl Weights for Q4K {
     }
 
     #[inline(always)]
-    fn add<S: Simd>(
-        s: S,
-        n: &mut [S::II; 4],
-        w: [&[[u8; 4]; 4]; 4],
-        by: [i16; 4],
-        x: &[[[u8; 32]; 2]; 4],
-    ) {
-        s.add_products::<4, true>(n, w, by, x);
+    fn products<S: Simd>(s: S, w: [Scaled<'_>; 4], x: &Group) -> [S::II; 4] {
+        s.block_products::<4, true>(w, x)
     }
 
     #[inline(always)]
@@ -449,7 +439,7 @@ impl Weights for Q4K {
                 let w = s.split(w);
                 for (n, x) in n.iter_mut().zip(x) {
                     if let Some((q, sums)) = x.get(b).and_then(|x| x.quarter(i)) {
-                        *n = s.add_all_by(*n, w, (s.pair(q), sums), by);
+                        *n = s.add_all_by::<true>(*n, w, (s.pair(q), sums), by);
                     }
                 }
             }
@@ -487,16 +477,23 @@ impl Q6K {
         Some((low, high.as_chunks().0.first_chunk()?, by, [a, b, 0, 0]))
     }
 
-    /// Gives each 64 weights to `to`, 32 more than they stand for.
+    /// Each 64 weights: 32 more than they stand for if `S` takes no negative
+    /// ones.
     #[inline(always)]
     fn quarters<S: Simd>(s: S, low: &[[[u8; 32]; 2]; 2], high: &[[u8; 32]; 2]) -> [S::BB; 4] {
         let ([a, b], [ha, hb]) = (low, high);
-        [
+        let mut w = [
             s.sixes::<false>(a, ha),
             s.sixes::<true>(a, ha),
             s.sixes::<false>(b, hb),
             s.sixes::<true>(b, hb),
-        ]
+        ];
+        if S::SIGNED {
+            for w in &mut w {
+                *w = s.less(*w, 32);
+            }
+        }
+        w
     }
 }
 
@@ -512,27 +509,25 @@ impl Weights for Q6K {
             s.put_pair(w, to);
         }
         to.by = by.map(|by| i16::from(by as i8));
-        for (to, by) in to.less.iter_mut().zip(to.by.as_chunks().0) {
-            *to = by.map(|by| -32 * by);
+        if !S::SIGNED {
+            for (to, by) in to.less.iter_mut().zip(to.by.as_chunks().0) {
+                *to = by.map(|by| -32 * by);
+            }
         }
         to.d = s.two_halves(d);
     }
 
     #[inline(always)]
-    fn add<S: Simd>(
-        s: S,
-        n: &mut [S::II; 4],
-        w: [&[[u8; 4]; 4]; 4],
-        by: [i16; 4],
-        x: &[[[u8; 32]; 2]; 4],
-    ) {
-        s.add_products::<4, false>(n, w, by, x);
+    fn products<S: Simd>(s: S, w: [Scaled<'_>; 4], x: &Group) -> [S::II; 4] {
+        s.block_products::<4, false>(w, x)
     }
 
     #[inline(always)]
     fn end<S: Simd>(s: S, mut n: S::II, w: &Strip, x: &Margin) -> [S::II; 2] {
-        for (x, by) in x.sums.iter().zip(w.less) {
-            n = s.add_pairs(n, x, by);
+        if !S::SIGNED {
+            for (x, by) in x.sums.iter().zip(w.less) {
+                n = s.add_pairs(n, x, by);
+            }
         }
         [n, s.pair_of_ints()]
     }
@@ -575,20 +570,23 @@ impl Weights for Q6K {
                 continue;
             };
             let by = by.map(|by| i16::from(by as i8));
-            let less = by.map(|by| -32 * by);
+            let less = by.map(|by| if S::SIGNED { 0 } else { -32 * by });
             let mut n = [s.pair_of_ints(); N];
             let quarters = Q6K::quarters(s, low, high);
             for (i, (w, by)) in quarters.into_iter().zip(by.as_chunks().0).enumerate() {
                 for (n, x) in n.iter_mut().zip(x) {
                     if let Some((q, sums)) = x.get(b).and_then(|x| x.quarter(i)) {
-                        *n = s.add_all_by(*n, w, (s.pair(q), sums), by);
+                        *n = s.add_all_by::<false>(*n, w, (s.pair(q), sums), by);
                     }
                 }
             }
             for ((y, n), x) in y.iter_mut().zip(n).zip(x) {
                 if let Some(x) = x.get(b) {
                     let ([n0, n1], [none, _]) = (s.halves(n), s.halves(s.pair_of_ints()));
-                    let n = s.add_i(s.add_i(n0, n1), s.madd(&x.sums, &less));
+                    let mut n = s.add_i(n0, n1);
+                    if !S::SIGNED {
+                        n = s.add_i(n, s.madd(&x.sums, &less));
+                    }
                     *y = s.settle_one(n, none, d, x.d, *y);
                 }
             }
@@ -758,12 +756,10 @@ fn tile<S: Simd, W: Weights>(
     // Weights are taken by four rows: as many sums as a CPU can work on at
     // a time, with activations that are read once for all of them.
     for ([a, b, c, d], to) in w.as_chunks().0.iter().zip(to.0.as_chunks_mut::<4>().0) {
-        let mut n = [s.pair_of_ints(); 4];
-        for (i, x) in x.0.as_flattened().iter().enumerate() {
-            if let (Some(a), Some(b), Some(c), Some(d)) = (a.at(i), b.at(i), c.at(i), d.at(i)) {
-                W::add(s, &mut n, [a.0, b.0, c.0, d.0], [a.1, b.1, c.1, d.1], x);
-            }
-        }
+        let (Some(wa), Some(wb), Some(wc), Some(wd)) = (a.row(), b.row(), c.row(), d.row()) else {
+            continue;
+        };
+        let n = W::products(s, [wa, wb, wc, wd], x);
         for ((n, w), to) in n.into_iter().zip([a, b, c, d]).zip(to) {
             let [n, m] = W::end(s, n, w, margin);
             s.settle(n, m, w.d, &margin.d, to);
@@ -916,11 +912,12 @@ fn mend<S: Simd>(s: S, p: &Product<'_>, rows: &mut [f32], to: &mut Products<'_>)
 }
 
 impl Strip {
-    /// 16 of the weights, and what to multiply them by.
+    /// The weights, and what to multiply each 16 by.
     #[inline(always)]
-    fn at(&self, i: usize) -> Option<(&[[u8; 4]; 4], i16)> {
+    fn row(&self) -> Option<Scaled<'_>> {
         let q = self.q.as_flattened().as_flattened();
-        Some((q.as_chunks().0.as_chunks().0.get(i)?, *self.by.get(i)?))
+        let q = q.as_chunks().0.as_chunks().0.first_chunk()?;
+        Some((q, &self.by))
     }
 }
 
