@@ -334,7 +334,7 @@ impl<'a> Tensor<'a> {
     }
 }
 
-/// Values as F32. Every NaN is the same one, as in Go: which bits a computed
+/// Values as F32. Every NaN is the same one: which bits a computed
 /// NaN has depends on the CPU.
 pub(super) fn f32_bytes(v: &[f64]) -> Vec<u8> {
     let bits = |x: &f64| match x.is_nan() {

@@ -217,7 +217,7 @@ impl Sampler {
 
     /// Draws from the 40 most likely tokens at a temperature, or picks the
     /// most likely one if that is not above 0. The same seed gives the same
-    /// draws on every machine, but not those of the Go package.
+    /// draws on every machine.
     pub fn new(temperature: f64, seed: u64) -> Sampler {
         Sampler {
             temperature,

@@ -2,6 +2,10 @@
 
 Notes from the first brainstorm. Nothing here is final; spec v0 comes next.
 
+
+> Parts of these notes were written when the reference implementation was in
+> Go. The files they name are in this repository's history up to the tag
+> v0.5.4; see [ADR 0010](adr/0010-rust-only.md).
 ## Goal
 
 An open model format that competes with ONNX and GGUF:
@@ -98,7 +102,8 @@ on servers and at the edge.
 ## Repository split
 
 - **mim** (this repo): spec, standard library, conformance corpus, reference
-  Go reader and writer. Depends on nothing.
+  reader and writer, first in Go and now in Rust (ADR 0010). Depends on
+  nothing.
 - **mimir**: imports mim to load and save models; the fast reference runtime.
 - **mimir-server**: imports both; holds the ONNX and GGUF importers and the
   PyTorch exporter.

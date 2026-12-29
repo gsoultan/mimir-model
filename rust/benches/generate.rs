@@ -1,7 +1,6 @@
 //! Times a language model of 50 million weights, too many for the caches of
 //! a CPU: a Llama of 4 layers, 1024 wide, with random weights. The model is
-//! written to a file whose name is printed, to time Go on the same with
-//! `MIM_MODEL=file go test -bench Generate -run xxx ./interp`.
+//! written to a file whose name is printed, to time other programs on it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

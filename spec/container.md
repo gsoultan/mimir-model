@@ -3,8 +3,9 @@
 Status: draft. This document defines the byte layout of a mim file: the
 preamble, the index, the section table, the tensor index and the weights
 section. It is the normative description of what the reference reader
-(`file.go`) accepts and what the reference writer (`writer.go`) produces.
-Every constant in `format.go` appears here with the same value.
+(`rust/src/file.rs`) accepts and what the reference writer
+(`rust/src/writer.rs`) produces. Every constant in `rust/src/format.rs`
+appears here with the same value.
 
 Element types are defined in spec/dtypes.md. The graph section is defined in
 spec/graph.md. The metadata section is defined in spec/metadata.md. Version
@@ -327,7 +328,7 @@ is in the first part.
 
 A reader MUST classify every rejected file with one of the codes below. The
 codes are strings so that two readers in different languages can be compared.
-`errors.go` defines the same set.
+`rust/src/error.rs` defines the same set.
 
 | code | raised when |
 |---|---|
@@ -374,7 +375,7 @@ the same order so they report the same code.
 ### 9.1 Hostile corpus
 
 The reference repository derives a corpus of invalid files from one valid
-file (`hostile_test.go`). A conforming reader MUST reject each with the
+file (`rust/tests/container.rs`). A conforming reader MUST reject each with the
 listed code:
 
 | file | code |

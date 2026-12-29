@@ -3,7 +3,8 @@
 Status: draft. This document defines the binary layout of the graph section
 (section kind 3). Operation semantics are in spec/primitives.md and
 spec/stdlib.md; the container is in spec/container.md. The reference
-implementation is `graph.go`.
+implementation is
+`rust/src/graph.rs`.
 
 The key words MUST, SHOULD and MAY are to be interpreted as described in
 RFC 2119.

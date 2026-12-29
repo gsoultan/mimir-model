@@ -2,9 +2,6 @@
 //! on the file named by the first argument. Std only:
 //!
 //!     cargo bench --bench container [-- path/to/model.mim]
-//!
-//! The Go side of the comparison is `go test -bench Container -run xxx .`
-//! in the repository root (container_bench_test.go).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

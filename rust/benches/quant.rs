@@ -2,9 +2,6 @@
 //! all of them. Std only:
 //!
 //!     cargo bench --bench quant
-//!
-//! The Go side is `go test -bench DequantizeAll -run xxx -cpu 1,4 .` in
-//! the repository root, on the same input bytes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -44,7 +41,7 @@ fn main() {
         DType::MXFP4,
         DType::AFFINE4_G64,
     ] {
-        // The same bytes as the Go benchmark: xorshift64 seeded with the
+        // xorshift64 seeded with the
         // dtype id, 4096 blocks, repeated.
         let mut x = u64::from(dt.0).wrapping_add(0x9E37_79B9_7F4A_7C15);
         let unit: Vec<u8> = (0..4096 * dt.block_bytes())

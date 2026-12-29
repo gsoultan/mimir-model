@@ -608,7 +608,7 @@ impl<'a> Graph<'a> {
     }
 
     /// Checks every row on its own: indices in range, known codes, reserved
-    /// bytes zero. In the order, and with the codes, of the Go decoder.
+    /// bytes zero. In the order, and with the codes, of the spec.
     fn check_rows(&self, scratch: &mut GraphScratch) -> Result<()> {
         let t = &self.tabs;
         let nstr = t.count(T_STRINGS) as u64;
@@ -1379,7 +1379,7 @@ impl<'g> Encoder<'g> {
         }
     }
 
-    /// Interns a string, in order of first use as the Go encoder does.
+    /// Interns a string, in order of first use.
     fn str(&mut self, s: &'g str) -> Result<u32> {
         if let Some(&i) = self.strings.get(s) {
             return Ok(i);

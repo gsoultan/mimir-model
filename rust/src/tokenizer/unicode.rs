@@ -1,6 +1,5 @@
 //! The general categories the pre-tokenizers of byte-level BPE ask about, of
-//! Unicode 15.0 as in Go, whose tests check the same digest of this table
-//! (tokenizer/unicode_test.go). Generated from Go's unicode package.
+//! Unicode 15.0. Generated from Go's unicode package.
 
 /// Where each run of characters of one class starts, times 4, plus its
 /// class: 0 other, 1 letter (L), 2 number (N), 3 white space. From U+0080.

@@ -1,6 +1,5 @@
 //! Times reading a training section and a LoRA adapter, both for the 288
-//! tensors of a 32-layer model. The Go side is `go test -bench State -run
-//! xxx .` in the repository root (container_bench_test.go).
+//! tensors of a 32-layer model.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

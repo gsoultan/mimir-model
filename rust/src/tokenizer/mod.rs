@@ -4,7 +4,7 @@
 //! Two kinds are supported, named by `tokenizer.ggml.model` as in GGUF:
 //! `"llama"`, the SentencePiece tokenizer of Llama 1 and 2, Mistral, Gemma
 //! and others, and `"gpt2"`, the byte-level BPE of Llama 3, Qwen 2 and
-//! others. The ids are those of the Go package, which follows llama.cpp.
+//! others. The ids are llama.cpp's.
 //!
 //! ```
 //! use mim::metadata::{Metadata, Value};
@@ -710,7 +710,6 @@ impl Pieces {
 mod tests {
     use super::*;
 
-    /// The words as Go's TestSplit has them.
     #[test]
     fn splits_words() {
         for (text, digits, want) in [
@@ -741,8 +740,7 @@ mod tests {
         }
     }
 
-    /// The classes of all characters: tokenizer/unicode_test.go has the
-    /// same digest of Go's.
+    /// The digest of the classes that Go's unicode package gives.
     #[test]
     fn classes_are_those_of_unicode_15() {
         let all: Vec<u8> = (0..=0x10FFFF)

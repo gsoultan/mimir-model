@@ -1,6 +1,6 @@
 //! Prints what a `.mim` file holds: its layout, tensors, metadata and
-//! graph. The output is that of the Go tool of the same name. Of a file at an
-//! `http://`, `https://` or `s3://` URL it only fetches what it prints.
+//! graph. Of a file at an `http://`, `https://` or `s3://` URL it only fetches
+//! what it prints.
 
 #[path = "shared/text.rs"]
 mod text;
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     let mut o = Options::default();
     let mut paths = Vec::new();
     for arg in std::env::args_os().skip(1) {
-        // Flags come first, with one dash or two, as Go's tools take them.
+        // Flags come first, with one dash or two.
         let flag = arg.to_str().filter(|_| paths.is_empty());
         match flag.and_then(|a| a.strip_prefix("--").or(a.strip_prefix('-'))) {
             Some("verify") => o.verify = true,
@@ -184,7 +184,7 @@ fn inspect(w: &mut impl Write, path: &std::path::Path, o: &Options) -> Result<()
     Ok(())
 }
 
-/// A list as Go prints one.
+/// A list in brackets, with spaces between.
 fn list<T: ToString>(items: impl IntoIterator<Item = T>) -> String {
     format!("[{}]", join(items, " "))
 }
@@ -194,7 +194,7 @@ fn join<T: ToString>(items: impl IntoIterator<Item = T>, sep: &str) -> String {
     all.join(sep)
 }
 
-/// A metadata value as Go prints it, or a little more than its first
+/// A metadata value, or a little more than its first
 /// `most` bytes.
 fn value(v: &ValueRef<'_>, most: usize) -> String {
     // Each item takes at least a space.
@@ -212,7 +212,7 @@ fn value(v: &ValueRef<'_>, most: usize) -> String {
     }
 }
 
-/// A float as Go's %g: the shortest digits that give it back, with an
+/// A float: the shortest digits that give it back, with an
 /// exponent below 1e-4 and from 1e+06.
 fn float(v: f64) -> String {
     if v.is_nan() {

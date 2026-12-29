@@ -1,6 +1,5 @@
 //! Times converting files to `.mim` in memory, section hashes included, and
-//! back. The Go side is `go test -bench 'Import|Export' -run xxx ./importer
-//! ./export`.
+//! back.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

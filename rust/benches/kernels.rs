@@ -1,5 +1,4 @@
-//! Times one primitive over 1024x1024 elements, on one thread. The Go side
-//! is `go test -bench Primitives -run xxx ./interp`.
+//! Times one primitive over 1024x1024 elements, on one thread.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

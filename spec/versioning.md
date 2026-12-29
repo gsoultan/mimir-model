@@ -133,8 +133,9 @@ major version and an ADR.
 A reader passes a file when it opens it, verifies its hashes and reports
 exactly the listed container, sections, tensors and metadata; a runtime
 passes it when it also reproduces the runs. The reference implementation
-of these checks is the Go package `compat`; `internal/compatgen` writes a
-new version's directory and refuses to touch an existing one.
+of these checks is `rust/tests/compat.rs`; `cargo run --example compatgen --
+DIR` in `rust` writes a new version's directory and refuses to touch an
+existing one.
 
 ## 5. Pre-release status
 
