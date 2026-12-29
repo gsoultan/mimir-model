@@ -973,16 +973,20 @@ fn visit(s: &Step, f: &mut impl FnMut(StorageId)) {
 }
 
 impl Assign<'_> {
-    fn take(&mut self, bytes: usize, exact: bool) -> usize {
+    /// A buffer for `bytes`; one that is not given back if `keep`.
+    fn take(&mut self, bytes: usize, exact: bool, keep: bool) -> usize {
         if !exact {
             // The smallest that is large enough, or else the largest, grown.
-            let found = self
-                .free
-                .range((bytes, 0)..)
-                .next()
-                .or_else(|| self.free.iter().next_back())
-                .copied();
-            if let Some(key) = found {
+            // A buffer that is kept is no larger than it has to be: the undo
+            // of a cache would otherwise hold a buffer of the largest step,
+            // in every layer.
+            let large = self.free.range((bytes, 0)..).next();
+            let small = self.free.range(..=(bytes, usize::MAX)).next_back();
+            let found = match keep {
+                true => small,
+                false => large.or(small),
+            };
+            if let Some(key) = found.copied() {
                 self.free.remove(&key);
                 if let Some(b) = self.bufs.get_mut(key.1) {
                     b.len = b.len.max(bytes);
@@ -1012,7 +1016,7 @@ impl Assign<'_> {
                     continue;
                 }
                 let (bytes, exact, keep) = (st.bytes, st.dedicated, st.keep || st.dedicated);
-                let buf = self.take(bytes, exact);
+                let buf = self.take(bytes, exact, keep);
                 if let Some(st) = self.storages.get_mut(t.st) {
                     st.place = Place::Buf(buf);
                 }
