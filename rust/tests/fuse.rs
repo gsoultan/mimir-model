@@ -342,3 +342,58 @@ fn pooling_gives_the_bits_of_the_primitives() {
         }
     }
 }
+
+/// Elementwise steps on values of which some broadcast to others, the
+/// largest too large for one thread: the bits are those of the primitives.
+#[test]
+fn elementwise_steps_give_the_bits_of_the_primitives() {
+    const UNARY: [Opcode; 4] = [Opcode::NEG, Opcode::RECIP, Opcode::SQRT, Opcode::TRUNC];
+    const BINARY: [Opcode; 3] = [Opcode::ADD, Opcode::MUL, Opcode::MAX];
+    for seed in 0..TIMES {
+        let mut net = Net {
+            b: Build::new(),
+            r: Rand(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            vals: vec![],
+            feeds: vec![],
+        };
+        let large = if net.r.once(20) { 20_000 } else { 40 };
+        let whole = [
+            1 + net.r.below(5),
+            1 + net.r.below(5),
+            1 + net.r.below(large),
+        ];
+        for i in 0..3 {
+            let shape: Shape = whole
+                .iter()
+                .map(|n| if i > 0 && net.r.once(2) { 1 } else { *n })
+                .collect();
+            let x = net.input(&shape);
+            net.vals.push((x, shape));
+        }
+        for _ in 0..3 + net.r.below(12) {
+            let ((x, a), (y, b)) = (net.some(), net.some());
+            let (out, shape) = if net.r.once(2) {
+                let op = UNARY[net.r.below(4) as usize];
+                (net.op(op, &[x], &a, vec![]), a)
+            } else {
+                let op = BINARY[net.r.below(3) as usize];
+                let shape: Shape = a.iter().zip(&b).map(|(a, b)| *a.max(b)).collect();
+                (net.op(op, &[x, y], &shape, vec![]), shape)
+            };
+            net.vals.push((out, shape));
+        }
+        let last = net.vals.last().unwrap().0 as usize;
+        for part in [1000, 4] {
+            let kept = |i: usize| i == last || (i as u64 * 7 + seed).is_multiple_of(part);
+            let bytes = model(&net, kept).unwrap();
+            let want = run(&bytes, &net.feeds, false, 1);
+            for threads in [1, 3] {
+                let got = run(&bytes, &net.feeds, true, threads);
+                assert!(
+                    got == want,
+                    "graph {seed}, one in {part} kept, {threads} threads"
+                );
+            }
+        }
+    }
+}
