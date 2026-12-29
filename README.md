@@ -258,8 +258,8 @@ and model-local composites, and applies variable updates atomically after each
 run. By default every result has the bits of the canonical bodies of the
 standard library. With `fast_paths(true)` it uses the tolerances of the spec
 to run the matrix products, attention and activations of a transformer in
-kernels of their own, with AVX2 and AVX-512 where the CPU has them, while the
-weights stay quantized. [rust/README.md](rust/README.md) says how fast that
+kernels of their own, with AVX2, AVX-512 and AMX where the CPU has them, while
+the weights stay quantized. [rust/README.md](rust/README.md) says how fast that
 is, and what the crate does to stay safe.
 
 ## Related projects
