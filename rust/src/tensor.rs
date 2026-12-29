@@ -129,7 +129,7 @@ impl Tensor {
 }
 
 /// A short list of sizes held inline: a shape, or strides.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Dims {
     d: [usize; MAX_RANK],
     rank: usize,

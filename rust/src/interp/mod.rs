@@ -867,6 +867,10 @@ impl Run<'_, '_> {
                 let operands = conv::Operands::new(c, then.iter().copied(), &inputs);
                 c.run(&operands, level, &mut scratch.conv, out.data, tick)
             }
+            Work::Map(m) => {
+                let (blocks, _) = m.blocks();
+                m.run(0..blocks, &inputs, level, &mut scratch.registers, out.data)
+            }
             Work::Cumsum {
                 axis,
                 exclusive,

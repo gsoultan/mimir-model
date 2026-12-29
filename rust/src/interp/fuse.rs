@@ -6,35 +6,45 @@
 //! of the window a chain of `shrink`s that takes it for every output, and a
 //! `max` or `add` of each with those before. [`pools`] finds these and makes
 //! one step of them. [`merge`] then adds the elementwise operations that
-//! follow a convolution or pooling to its step.
+//! follow a convolution or pooling to its step. [`maps`] makes one step of
+//! those that are left and compute one value between them, such as the body
+//! of a sigmoid.
 
 use super::plan::{visit, PlanAttr, Step, StorageId, Work, T};
 use super::MAX_INPUTS;
 use crate::graph::{Attr, AttrValue, Ints, Opcode};
 use crate::kernels::conv::{follows, Fast, With, MAX_THEN};
-use crate::kernels::scalar;
+use crate::kernels::map::{self, Arg, Map, Node};
+use crate::kernels::{broadcast, num_inputs, scalar};
 use crate::tensor::Dims;
 use crate::DType;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Merges what it can in a block of steps and the blocks inside it. `kept`
-/// tells which values are read by more than the steps.
-pub(super) fn fuse(steps: &mut Vec<Step>, kept: &dyn Fn(StorageId) -> bool) {
+/// tells which values are read by more than the steps, and `known` the bytes
+/// of those that are constants.
+pub(super) fn fuse<'k>(
+    steps: &mut Vec<Step>,
+    kept: &dyn Fn(StorageId) -> bool,
+    known: &dyn Fn(&T) -> Option<&'k [u8]>,
+) {
     for s in steps.iter_mut() {
         match &mut s.work {
             Work::While(l) => {
-                fuse(&mut l.cond, kept);
-                fuse(&mut l.body, kept);
+                fuse(&mut l.cond, kept, known);
+                fuse(&mut l.body, kept, known);
             }
             Work::If(b) => {
-                fuse(&mut b.then, kept);
-                fuse(&mut b.other, kept);
+                fuse(&mut b.then, kept, known);
+                fuse(&mut b.other, kept, known);
             }
             _ => {}
         }
     }
     pools(steps, kept);
     merge(steps, kept);
+    maps(steps, kept, known);
 }
 
 /// How often the steps name each value: twice if it is read once.
@@ -411,4 +421,164 @@ fn elementwise(s: &Step, made: impl Fn(&T) -> Option<usize>) -> Option<(Opcode, 
         .into_iter()
         .flatten()
         .max_by_key(|(_, _, at, _)| *at)
+}
+
+/// Whether a step can be part of a [`Map`]. It then has the shape of its
+/// output; its operands broadcast to it.
+fn mappable(s: &Step) -> bool {
+    let (Work::Prim(op, attrs), [y]) = (&s.work, s.outputs.as_slice()) else {
+        return false;
+    };
+    // One with attributes is an error, which running it finds.
+    if !map::maps(*op) || !attrs.is_empty() || y.shape.contains(&0) {
+        return false;
+    }
+    let (inputs, to) = match (op, s.inputs.as_slice()) {
+        (&Opcode::WHERE, [c, rest @ ..]) if c.dtype == DType::BOOL => (rest, DType::F32),
+        (&Opcode::WHERE, _) => return false,
+        (&Opcode::CMPLT | &Opcode::CMPEQ, inputs) => (inputs, DType::BOOL),
+        (_, inputs) => (inputs, DType::F32),
+    };
+    // Whatever the kernel would reject is left to it.
+    let mut shapes = [&[][..]; 3];
+    for (to, x) in shapes.iter_mut().zip(&s.inputs) {
+        *to = &x.shape;
+    }
+    let n = s.inputs.len();
+    y.dtype == to
+        && inputs.iter().all(|x| x.dtype == DType::F32)
+        && num_inputs(*op) == Some(n)
+        && shapes
+            .get(..n)
+            .and_then(|s| broadcast(*op, s).ok())
+            .is_some_and(|shape| *shape == *y.shape)
+}
+
+/// Makes one step of elementwise ones that compute one value: from the last
+/// to the first, each takes in those whose result only it and those that it
+/// already has read, element by element.
+fn maps<'k>(
+    steps: &mut Vec<Step>,
+    kept: &dyn Fn(StorageId) -> bool,
+    known: &dyn Fn(&T) -> Option<&'k [u8]>,
+) {
+    let names = named(steps);
+    // The step that computes a value.
+    let mut made: HashMap<StorageId, usize> = HashMap::new();
+    for (i, s) in steps.iter().enumerate().filter(|(_, s)| mappable(s)) {
+        made.extend(s.outputs.iter().map(|y| (y.st, i)));
+    }
+    let mut taken = vec![false; steps.len()];
+    for root in (0..steps.len()).rev() {
+        let Some(y) = steps.get(root).filter(|s| mappable(s)).and_then(one) else {
+            continue;
+        };
+        if y.dtype != DType::F32 || taken.get(root) != Some(&false) {
+            continue;
+        }
+        let Some(len) = y.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) else {
+            continue;
+        };
+        // The steps of the map, and how often they read each value whole.
+        let mut all = BTreeSet::from([root]);
+        let mut reads: HashMap<StorageId, usize> = HashMap::new();
+        let mut others: HashSet<(StorageId, Dims, Dims)> = HashSet::new();
+        // Those that may be taken in, of which the last is looked at first:
+        // whatever reads its result comes after it.
+        let mut next = BTreeSet::new();
+        let mut look = Some(root);
+        while let Some(i) = look {
+            let Some(s) = steps.get(i) else {
+                break;
+            };
+            let Some(to) = one(s) else {
+                break;
+            };
+            let whole = reads.get(&to.st).copied().unwrap_or(0);
+            let ours = i == root || names.get(&to.st) == Some(&(whole + 1)) && !kept(to.st);
+            let mut more = others.clone();
+            more.retain(|(st, ..)| i == root || *st != to.st);
+            for x in s.inputs.iter().filter(|x| single(x, known).is_none()) {
+                more.insert((x.st, x.shape, to.shape));
+            }
+            // How many operands there will be is only known at the end:
+            // those that others compute may still be taken in.
+            if ours && more.len() <= MAX_INPUTS && all.len() < map::MOST {
+                all.insert(i);
+                others = more;
+                for x in &s.inputs {
+                    if *x.shape == *to.shape {
+                        *reads.entry(x.st).or_default() += 1;
+                        next.extend(made.get(&x.st).filter(|m| **m < i));
+                    }
+                }
+            }
+            look = next.pop_last();
+        }
+        let Some((map, inputs)) = map_of(steps, &all, len, known) else {
+            continue;
+        };
+        for i in &all {
+            if let Some(t) = taken.get_mut(*i) {
+                *t = *i != root;
+            }
+        }
+        if let Some(s) = steps.get_mut(root) {
+            (s.work, s.inputs) = (Work::Map(Arc::new(map)), inputs);
+        }
+    }
+    let mut taken = taken.into_iter();
+    steps.retain(|_| taken.next() != Some(true));
+}
+
+/// The only output of a step.
+fn one(s: &Step) -> Option<T> {
+    match s.outputs.as_slice() {
+        [y] => Some(*y),
+        _ => None,
+    }
+}
+
+/// The number that a constant is.
+fn single<'k>(x: &T, known: &dyn Fn(&T) -> Option<&'k [u8]>) -> Option<f32> {
+    let bytes = known(x).filter(|_| x.dtype == DType::F32)?;
+    Some(f32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The map of some steps, and its inputs.
+fn map_of<'k>(
+    steps: &[Step],
+    all: &BTreeSet<usize>,
+    len: usize,
+    known: &dyn Fn(&T) -> Option<&'k [u8]>,
+) -> Option<(Map, Vec<T>)> {
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut of: HashMap<StorageId, usize> = HashMap::new();
+    let (mut inputs, mut shapes): (Vec<T>, Vec<(Dims, Dims)>) = Default::default();
+    for s in all.iter().filter_map(|i| steps.get(*i)) {
+        let (Work::Prim(op, _), Some(y)) = (&s.work, one(s)) else {
+            return None;
+        };
+        let mut args = Vec::new();
+        for x in &s.inputs {
+            if let Some(n) = of.get(&x.st) {
+                args.push(Arg::Node(*n));
+            } else if let Some(x) = single(x, known) {
+                args.push(Arg::Const(x));
+            } else {
+                let mut have = inputs.iter().zip(&shapes);
+                let same = have.position(|(t, (from, to))| {
+                    t.st == x.st && **from == *x.shape && **to == *y.shape
+                });
+                args.push(Arg::Input(same.unwrap_or(inputs.len())));
+                if same.is_none() {
+                    inputs.push(*x);
+                    shapes.push((x.shape, y.shape));
+                }
+            }
+        }
+        of.insert(y.st, nodes.len());
+        nodes.push(Node { op: *op, args });
+    }
+    Some((Map::new(&nodes, len, &shapes).ok()?, inputs))
 }

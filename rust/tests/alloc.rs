@@ -1,6 +1,7 @@
 //! Counts heap allocations with a global allocator: after the first parse,
 //! opening a file, looking tensors up, reading their bytes and reading
-//! metadata allocate nothing.
+//! metadata allocate nothing. It counts the bytes in use too: loading and
+//! running a model and letting go of it leaves none behind.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -21,18 +22,23 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static LIVE: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: defers to the system allocator; the counter does not allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
+        LIVE.fetch_add(l.size() as u64, Relaxed);
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        LIVE.fetch_sub(l.size() as u64, Relaxed);
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Relaxed);
+        LIVE.fetch_add(n as u64, Relaxed);
+        LIVE.fetch_sub(l.size() as u64, Relaxed);
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -258,7 +264,7 @@ fn warm_paths_allocate_nothing() {
     let y = b.op(0, Opcode::MAX, &[one, two], half, vec![]);
     b.output(0, "y", y);
     models.push(("pictures".into(), b.bytes()));
-    for ((name, bytes), fast) in models.iter().flat_map(|m| [(m, false), (m, true)]) {
+    let run_all = |(name, bytes): &(String, Vec<u8>), fast: bool| {
         let file = File::parse(bytes).unwrap();
         let program = mim::interp::Program::load(&file).unwrap().fast_paths(fast);
         let g = program.graph();
@@ -295,6 +301,21 @@ fn warm_paths_allocate_nothing() {
                 );
             });
         }
+    };
+    for (model, fast) in models.iter().flat_map(|m| [(m, false), (m, true)]) {
+        // The first time may fill what the standard library keeps.
+        run_all(model, fast);
+        // A thread lets go of its name a moment after it is waited for.
+        let live = || {
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
+            let looks = (0..20).map(|_| (pause(), LIVE.load(Relaxed)).1);
+            looks.min().unwrap()
+        };
+        let before = live();
+        for _ in 0..3 {
+            run_all(model, fast);
+        }
+        assert_eq!(live(), before, "{} (fast {fast}) leaks", model.0);
     }
 
     // Writing text with a language model: a token at a time, picked and drawn.

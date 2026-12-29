@@ -35,6 +35,7 @@ pub(crate) struct Scratch {
     pub(crate) common: Common,
     pub(crate) linear: Own,
     pub(crate) matrix: matrix::Own,
+    pub(crate) registers: Vec<super::map::Register>,
     pub(crate) conv: conv::Own,
 }
 

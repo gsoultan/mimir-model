@@ -20,6 +20,7 @@ use crate::graph::Opcode;
 use crate::kernels::attention::{self, Attention};
 use crate::kernels::composite::{self, sized, Common, Conv, Linear, Tick};
 use crate::kernels::conv::{self, Fast, With, MAX_THEN};
+use crate::kernels::map::{self, Map};
 use crate::kernels::matrix;
 use crate::kernels::transformer::{self, Gate};
 use crate::simd::Level;
@@ -43,7 +44,7 @@ const LEAST: usize = 4_000;
 const LOOK_OUT: Duration = Duration::from_micros(50);
 
 /// The kernels whose work can be cut.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Kernel {
     Matmul,
     /// With the length of the rows.
@@ -53,6 +54,7 @@ enum Kernel {
     Linear(Linear),
     Attention(Attention),
     Gated(Gate),
+    Map(Arc<Map>),
     RmsNorm {
         n: usize,
         epsilon: f64,
@@ -60,7 +62,7 @@ enum Kernel {
 }
 
 /// A step to share.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Cut {
     kernel: Kernel,
     /// What the output is made of: rows, planes, heads; for `Linear`, rows
@@ -141,6 +143,11 @@ impl Cut {
             }
             // Eight elements at a time.
             Work::Gated(g) => (Kernel::Gated(*g), elems.div_ceil(8), 1, elems),
+            Work::Map(m) => {
+                let (blocks, cost) = m.blocks();
+                let work = blocks.saturating_mul(cost);
+                (Kernel::Map(Arc::clone(m)), blocks, 1, work)
+            }
             Work::RmsNorm { n, epsilon } => {
                 let (n, epsilon) = (*n, *epsilon);
                 let kernel = Kernel::RmsNorm { n, epsilon };
@@ -153,9 +160,10 @@ impl Cut {
             return None;
         }
         let size = crate::tensor::tensor_size(out.dtype, &out.shape).ok()?;
-        let bytes = match kernel {
+        let bytes = match &kernel {
             Kernel::Linear(_) | Kernel::FastConv(..) => 0,
             Kernel::Gated(_) => 32,
+            Kernel::Map(_) => 4 * map::BLOCK,
             _ => size / units,
         };
         let mut inputs = [None; MAX_INPUTS];
@@ -226,6 +234,7 @@ impl Cut {
                 )?;
             }
             Kernel::Attention(a) => a.ready(&mut own.attention)?,
+            Kernel::Map(m) => m.ready(&mut own.registers)?,
             Kernel::CloseMatmul(k) => matrix::Matmul::ready(*k, &mut own.matrix)?,
             _ => {}
         }
@@ -268,12 +277,13 @@ impl Cut {
                 continue;
             }
             // What these have of a tensor as long as the output; the last
-            // eight elements of a gate may be fewer.
+            // eight elements of a gate may be fewer, and the last block.
             let from = first * self.bytes;
             let end = |d: &[u8]| (from + count * self.bytes).min(d.len());
             let some = |t: &TensorRef<'_>| (from.min(t.data.len()), end(t.data));
-            let size = match self.kernel {
+            let size = match &self.kernel {
                 Kernel::Gated(_) => end(x.data).saturating_sub(from),
+                Kernel::Map(_) => (count * self.bytes).min(self.size.saturating_sub(from)),
                 _ => count * self.bytes,
             };
             let mut to = TensorMut {
@@ -309,6 +319,11 @@ impl Cut {
                     tick()?;
                     transformer::gated(*g, cut(x, some(x)), cut(y, some(y)), level, to.data);
                 }
+                Kernel::Map(m) => {
+                    tick()?;
+                    let blocks = first..first + count;
+                    m.run(blocks, inputs, level, &mut own.registers, to.data)?;
+                }
                 Kernel::RmsNorm { n, epsilon } => {
                     tick()?;
                     let scale = second.then_some(y.data);
@@ -337,6 +352,7 @@ struct Own {
     bytes: Vec<u8>,
     linear: composite::Own,
     matrix: matrix::Own,
+    registers: Vec<map::Register>,
     conv: conv::Own,
 }
 
@@ -606,7 +622,7 @@ impl<'p, 'a> Workers<'p, 'a> {
                     sized(g, data.len())?.copy_from_slice(data);
                 }
             }
-            lent.cut = Some(*cut);
+            lent.cut = Some(cut.clone());
             lent.plan = Some(Arc::clone(run.plan));
             lent.swap(run);
             lent.part(out);
