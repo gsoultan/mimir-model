@@ -86,6 +86,10 @@ name = "generate"
 harness = false
 
 [[bench]]
+name = "pictures"
+harness = false
+
+[[bench]]
 name = "tokenizer"
 harness = false
 

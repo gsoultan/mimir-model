@@ -1,4 +1,5 @@
-//! Times whole models, on one thread, on inputs of the recorded shapes.
+//! Times whole models, on one thread, on inputs of the recorded shapes, on
+//! the exact and on the fast paths.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -6,8 +7,8 @@
     clippy::indexing_slicing
 )]
 
-use mim::interp::Program;
-use mim::{DType, File, Tensor};
+use mim::interp::{Program, Session};
+use mim::{DType, File, Tensor, TensorRef};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -49,15 +50,26 @@ fn main() {
         let mut session = program.session().unwrap();
         session.run(&feeds).unwrap();
         let first = load.elapsed().as_nanos() as f64;
-        let mut best = f64::INFINITY;
-        for _ in 0..5 {
-            let (t, mut n) = (Instant::now(), 0u32);
-            while t.elapsed().as_millis() < 200 {
-                black_box(session.run(black_box(&feeds)).unwrap());
-                n += 1;
-            }
-            best = best.min(t.elapsed().as_nanos() as f64 / f64::from(n));
-        }
-        println!("{name:<16} {best:>12.0} ns/run, {first:>12.0} ns to load and run once");
+        let exact = best(&mut session, &feeds);
+        let program = Program::load(&file).unwrap().fast_paths(true);
+        let fast = best(&mut program.session().unwrap(), &feeds);
+        println!(
+            "{name:<16} {exact:>10.0} ns/run, {fast:>10.0} on the fast paths, \
+             {first:>10.0} ns to load and run once"
+        );
     }
+}
+
+fn best(session: &mut Session<'_, '_>, feeds: &[(&str, TensorRef<'_>)]) -> f64 {
+    session.run(feeds).unwrap();
+    let mut best = f64::INFINITY;
+    for _ in 0..5 {
+        let (t, mut n) = (Instant::now(), 0u32);
+        while t.elapsed().as_millis() < 200 {
+            black_box(session.run(black_box(feeds)).unwrap());
+            n += 1;
+        }
+        best = best.min(t.elapsed().as_nanos() as f64 / f64::from(n));
+    }
+    best
 }
