@@ -173,13 +173,13 @@ fn products() {
     for case in 0..400 {
         let (dt, unit) = dtypes[case % dtypes.len()];
         let k = match unit {
-            1 => 1 + r.below(100),
+            1 => 1 + r.below(200),
             _ => unit * (1 + r.below(768 / unit)),
         };
         // A few rows of x or, now and then, enough to be multiplied together.
         let most = if r.below(4) == 0 { 40 } else { 6 };
         let m = 1 + r.below(most);
-        let n = 1 + r.below(70);
+        let n = 1 + r.below(150);
         let w = weights(&mut r, dt, n, k);
         // Rows of very different sizes, some with values that cannot be
         // rounded to 8 bits, and blocks of zeros.
@@ -239,6 +239,36 @@ fn products() {
                     check(&what, y[i * n + j], want, (k + 2) as f64 * U * size + half);
                 }
             }
+        }
+    }
+}
+
+/// `matmul.v1`, with batches that broadcast.
+#[test]
+fn matrices() {
+    let mut r = Rand(0x0BAD_5EED_1234_5678);
+    for case in 0..200 {
+        let (m, k, n) = (1 + r.below(120), 1 + r.below(200), 1 + r.below(150));
+        let (p, q) = ([1, 3][r.below(2)], [1, 3][r.below(2)]);
+        let scale = [1.0, 1e-3, 1e18, 1e-30][r.below(4)];
+        let (mut a, b) = (r.floats(p * m * k, scale), r.floats(q * k * n, 1.0));
+        if case % 10 == 9 {
+            a[r.below(p * m * k)] = [f32::NAN, f32::INFINITY][r.below(2)];
+        }
+        let inputs = [&f32t(&[p, m, k], &a), &f32t(&[q, k, n], &b)];
+        let batch = p.max(q);
+        let y = call("matmul.v1", &[], &inputs, &[batch, m, n], true);
+        for (at, y) in y.iter().enumerate() {
+            let (i, row, column) = (at / n / m, at / n % m, at % n);
+            let (mut want, mut size) = (0.0, 0.0);
+            for t in 0..k {
+                let a = f64::from(a[(i % p * m + row) * k + t]);
+                let b = f64::from(b[(i % q * k + t) * n + column]);
+                want += a * b;
+                size += (a * b).abs();
+            }
+            let what = format!("case {case}: {i} {row} {column} of {m} {k} {n}");
+            check(&what, *y, want, k as f64 * U * size);
         }
     }
 }

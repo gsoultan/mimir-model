@@ -12,6 +12,7 @@ use super::attention::{self, Shown};
 use super::conv;
 use super::elementwise::{with_float, with_int};
 use super::fast;
+use super::matrix;
 use super::movement;
 use super::quantized;
 use super::walk::{broadcast_strides, run, run_mut, Bf16, Elem, Float, Walk, F16};
@@ -33,6 +34,7 @@ pub(crate) struct Scratch {
     keys: Vec<(u64, usize)>,
     pub(crate) common: Common,
     pub(crate) linear: Own,
+    pub(crate) matrix: matrix::Own,
     pub(crate) conv: conv::Own,
 }
 
@@ -60,6 +62,7 @@ pub(crate) struct Own {
     floats: Vec<f32>,
     tiles: Vec<Tile>,
     bench: Vec<quantized::Bench>,
+    matrix: matrix::Own,
 }
 
 /// Some rows of the products of a [`Linear`], as they were computed.
@@ -70,6 +73,9 @@ pub(crate) struct Part<'a> {
     tiles: &'a [Tile],
     /// Those with the others: for each row of w an element for each.
     rest: &'a [f32],
+    /// Or all of them, if they are those of `matrix`: for each `PIECE` rows
+    /// of w as many elements for each row of x.
+    panels: &'a [f32],
 }
 
 /// `v` as `n` elements, grown if need be.
@@ -257,6 +263,15 @@ impl Linear {
         }
     }
 
+    /// Whether they are those of `matrix`.
+    fn by_floats(&self, w: DType) -> bool {
+        match self.tolerance {
+            Tolerance::Exact => false,
+            Tolerance::Close => true,
+            Tolerance::Rounded(_) => !self.by_blocks(w) && !fast::has_bytes(w),
+        }
+    }
+
     /// Readies the activations for [`Linear::part`].
     pub(crate) fn prepare(
         &self,
@@ -286,6 +301,9 @@ impl Linear {
         let size = if self.by_blocks(w) {
             quantized::room(count, rows)
                 .and_then(|[t, rest]| Some([t, k.checked_mul(2)?.checked_add(rest)?]))
+        } else if self.by_floats(w) {
+            let pieces = count.checked_next_multiple_of(PIECE);
+            pieces.and_then(|n| Some([0, n.checked_mul(rows)?]))
         } else {
             let tiles = match self.tolerance {
                 Tolerance::Exact => 1 + LANES,
@@ -307,6 +325,9 @@ impl Linear {
         sized(&mut own.tiles, tiles)?;
         sized(&mut own.floats, floats)?;
         sized(&mut own.bench, usize::from(self.by_blocks(w)))?;
+        if self.by_floats(w) {
+            matrix::Weights::ready(w, self.k, &mut own.matrix)?;
+        }
         Ok(())
     }
 
@@ -348,7 +369,30 @@ impl Linear {
                     },
                 });
             }
-            return Ok(Part { tiles, rest });
+            return Ok(Part {
+                tiles,
+                rest,
+                panels: &[],
+            });
+        }
+        if self.by_floats(w.dtype) {
+            for (i, y) in floats.chunks_exact_mut((PIECE * rows).max(1)).enumerate() {
+                tick()?;
+                let p = matrix::Weights {
+                    dtype: w.dtype,
+                    k,
+                    w: from(first + i * PIECE),
+                    row_bytes,
+                    count: PIECE.min(count - i * PIECE),
+                    x: acts.x.get(..k * rows).unwrap_or(&[]),
+                };
+                p.multiply(level, &mut own.matrix, y)?;
+            }
+            return Ok(Part {
+                tiles: &[],
+                rest: &[],
+                panels: floats,
+            });
         }
         let (y, rest) = floats.split_at_mut(count * rows);
         let (row, tile) = rest.split_at_mut(k);
@@ -365,14 +409,15 @@ impl Linear {
                 row_bytes,
                 w: from(first),
                 x: acts.x.get(..k * rows).unwrap_or(&[]),
-                acts: match self.tolerance {
-                    Tolerance::Rounded(_) if fast::has_bytes(w.dtype) => Some(&acts.round),
-                    _ => None,
-                },
+                acts: &acts.round,
             };
             level.run(fast::Multiply { p: &p, row, y });
         }
-        Ok(Part { tiles, rest: y })
+        Ok(Part {
+            tiles,
+            rest: y,
+            panels: &[],
+        })
     }
 
     /// At most `LANES` rows of products as the canonical body forms them.
@@ -452,8 +497,25 @@ impl Job for Put<'_> {
 
     #[inline(always)]
     fn run<S: Simd>(self, s: S) {
-        let Part { tiles, rest } = self.from;
+        let Part {
+            tiles,
+            rest,
+            panels,
+        } = self.from;
         let (n, count) = (self.n, self.count);
+        if !panels.is_empty() {
+            for (i, rows) in panels.chunks_exact((PIECE * self.rows).max(1)).enumerate() {
+                let (first, count) = (i * PIECE, PIECE.min(count - i * PIECE));
+                for (i, y) in rows.chunks_exact(PIECE).enumerate() {
+                    let at = i * n + self.first + first;
+                    if let (Some(y), Some(to)) = (y.get(..count), self.out.get_mut(at..at + count))
+                    {
+                        matrix::give(s, y, to);
+                    }
+                }
+            }
+            return;
+        }
         let groups = tiles.len() / count.div_ceil(16).max(1);
         let grouped = self.rows.min(groups * 16);
         for i in 0..grouped {
@@ -852,6 +914,7 @@ mod tests {
             let from = Part {
                 tiles: &tiles,
                 rest: &rest,
+                panels: &[],
             };
             for level in Level::all() {
                 let mut out = bytes(&before);

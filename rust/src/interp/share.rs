@@ -20,6 +20,7 @@ use crate::graph::Opcode;
 use crate::kernels::attention::{self, Attention};
 use crate::kernels::composite::{self, sized, Common, Conv, Linear, Tick};
 use crate::kernels::conv::{self, Fast, With, MAX_THEN};
+use crate::kernels::matrix;
 use crate::kernels::transformer::{self, Gate};
 use crate::simd::Level;
 use crate::tensor::{TensorMut, TensorRef};
@@ -45,12 +46,17 @@ const LOOK_OUT: Duration = Duration::from_micros(50);
 #[derive(Clone, Copy, Debug)]
 enum Kernel {
     Matmul,
+    /// With the length of the rows.
+    CloseMatmul(usize),
     Conv(Conv),
     FastConv(Fast, [Option<(Opcode, With)>; MAX_THEN]),
     Linear(Linear),
     Attention(Attention),
     Gated(Gate),
-    RmsNorm { n: usize, epsilon: f64 },
+    RmsNorm {
+        n: usize,
+        epsilon: f64,
+    },
 }
 
 /// A step to share.
@@ -89,10 +95,14 @@ impl Cut {
         let mut together = 1;
         // The units, units that belong together, and nanoseconds in all.
         let (kernel, units, step, work) = match &s.work {
-            Work::Matmul => {
+            Work::Matmul { close } => {
                 let k = s.inputs.first().map_or(0, |a| a.dim(a.rank().max(1) - 1));
-                let work = elems.saturating_mul(k) / 4;
-                (Kernel::Matmul, elems / dim(1).max(1), 1, work)
+                let (kernel, each) = match close {
+                    true => (Kernel::CloseMatmul(k), 32),
+                    false => (Kernel::Matmul, 4),
+                };
+                let work = elems.saturating_mul(k) / each;
+                (kernel, elems / dim(1).max(1), 1, work)
             }
             Work::Conv(c) => {
                 let w = s.inputs.get(1).map_or(0, |w| product(&w.shape));
@@ -216,6 +226,7 @@ impl Cut {
                 )?;
             }
             Kernel::Attention(a) => a.ready(&mut own.attention)?,
+            Kernel::CloseMatmul(k) => matrix::Matmul::ready(*k, &mut own.matrix)?,
             _ => {}
         }
         sized(&mut own.bytes, self.each * self.bytes)?;
@@ -274,6 +285,15 @@ impl Cut {
             let fourth = self.inputs.get(3).is_some_and(|t| t.is_some());
             match &self.kernel {
                 Kernel::Matmul => composite::matmul(first, x, y, &mut to, tick)?,
+                Kernel::CloseMatmul(_) => {
+                    let shape = &self.out.shape;
+                    let m = matrix::Matmul {
+                        a: *x,
+                        b: *y,
+                        shape,
+                    };
+                    m.run(first, level, &mut own.matrix, to.data, tick)?;
+                }
                 Kernel::Conv(c) => composite::conv2d(c, first, x, y, &mut to, tick)?,
                 Kernel::Attention(a) => {
                     let operands = attention::Operands {
@@ -316,6 +336,7 @@ struct Own {
     attention: attention::Own,
     bytes: Vec<u8>,
     linear: composite::Own,
+    matrix: matrix::Own,
     conv: conv::Own,
 }
 

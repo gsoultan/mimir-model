@@ -190,7 +190,10 @@ pub(super) enum Work {
     },
     /// Copies the input's bytes.
     Copy,
-    Matmul,
+    /// Whether it may be within the tolerance of `matmul.v1`.
+    Matmul {
+        close: bool,
+    },
     Linear(Linear),
     /// Fast paths of whole composites.
     Attention(Attention),
