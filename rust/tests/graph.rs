@@ -40,7 +40,7 @@ fn op(opcode: Opcode, inputs: &[u32], outputs: &[u32], attrs: Vec<(&str, AttrVal
     }
 }
 
-/// The graph of the Go tests' sampleGraph: a composite call, a while loop
+/// A composite call, a while loop
 /// and a cache-style variable update.
 fn sample() -> GraphBuf {
     use AttrValueBuf as A;
@@ -456,7 +456,7 @@ fn shared_rows_cannot_hang_the_reader() {
 }
 
 #[test]
-fn broken_input_gives_an_error_never_a_panic() {
+fn damaged_graphs_do_no_harm() {
     let good = sample().encode().unwrap();
     let mut scratch = GraphScratch::new();
     for n in 0..good.len() {
@@ -478,14 +478,15 @@ fn broken_input_gives_an_error_never_a_panic() {
             check(&b);
         }
     }
-    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let (times, other) = common::fuzz();
+    let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ other;
     let mut next = || {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         x
     };
-    for _ in 0..40_000 {
+    for _ in 0..40_000 * times {
         let mut b = good.clone();
         for _ in 0..1 + next() % 4 {
             let r = next();
@@ -503,7 +504,7 @@ fn broken_input_gives_an_error_never_a_panic() {
     assert!(accepted > 0);
 }
 
-/// Graphs the Go writer wrote: the names it recorded, and the same bytes
+/// Graphs of the releases: the names it recorded, and the same bytes
 /// when encoded again.
 #[test]
 fn compatibility_corpus() {

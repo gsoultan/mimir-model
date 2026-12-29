@@ -1,4 +1,4 @@
-//! Checks the importers against the Go ones, which write the digests in
+//! Checks the importers against the Go ones, which wrote the digests in
 //! `testdata/import/digests.txt`, and the graphs they build against
 //! llama.cpp.
 #![allow(
@@ -250,10 +250,11 @@ fn converts_hugging_face_as_go_does() {
 
 /// Damaged side files are errors at worst.
 #[test]
-fn damaged_side_files_do_not_panic() {
-    let mut r = 0x9e37_79b9_7f4a_7c15;
+fn damaged_side_files_do_no_harm() {
+    let (times, other) = common::fuzz();
+    let mut r = 0x9e37_79b9_7f4a_7c15 ^ other;
     hugging_face(|_, s, files| {
-        for i in 0..200 {
+        for i in 0..200 * times {
             let mut files = files.clone();
             if let Some(f) = &mut files[i % 7] {
                 if !f.is_empty() {
@@ -280,7 +281,7 @@ fn f32s(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// The models of `testdata/onnx/cases.json` convert as Go converts them,
+/// The models of `testdata/onnx/cases.json` convert as Go converted them,
 /// damaged or not, and run as onnxruntime runs them. Those without an
 /// output must be refused.
 #[test]
@@ -326,9 +327,128 @@ fn onnx_model_converts_to_the_file_go_writes() {
     let model = std::fs::read(testdata("onnx/tiny-cnn.onnx")).unwrap();
     let want = std::fs::read(testdata("onnx/tiny-cnn.mim")).unwrap();
     assert!(parse_onnx(&model).unwrap().to_vec(true).unwrap() == want);
-    let mut r = 0x9e37_79b9_7f4a_7c15;
-    for _ in 0..5000 {
-        let _ = digest(parse_onnx(&damage(&mut r, &model)));
+}
+
+/// Damaged files of every format are refused or read as something, and do
+/// not make the reader panic, hang or take much memory.
+#[test]
+fn damaged_files_do_no_harm() {
+    let (times, other) = common::fuzz();
+    let mut r = 0x9e37_79b9_7f4a_7c15 ^ other;
+    for (path, n) in [
+        ("onnx/tiny-cnn.onnx", 5000),
+        ("import/tiny.gguf", 5000),
+        ("import/tiny.safetensors", 5000),
+        ("llama/tiny-q4km.gguf", 200),
+    ] {
+        let model = std::fs::read(testdata(path)).unwrap();
+        for _ in 0..n * times {
+            let b = damage(&mut r, &model);
+            let _ = match path.ends_with("onnx") {
+                true => digest(parse_onnx(&b)),
+                false => digest(parse(&b)),
+            };
+        }
+    }
+}
+
+/// A model with a cache of three sequences: a prompt in two of them at once,
+/// and then a token each at a time. Every logit is as the oracle's, so none
+/// sees what another holds.
+#[test]
+fn sequences_in_slots_do_not_mix() {
+    for arch in LLAMA_ARCHITECTURES {
+        let want = std::fs::read_to_string(testdata(&format!("{arch}/expected.json"))).unwrap();
+        let want = Json::parse(&want);
+        let b = std::fs::read(testdata(&format!("{arch}/{}", want.get("model").str()))).unwrap();
+        let o = LlamaOptions {
+            context: 64,
+            slots: 3,
+            ..LlamaOptions::default()
+        };
+        let mut s = parse(&b).unwrap();
+        build_llama(&mut s, &o).unwrap();
+        let bytes = s.to_vec(true).unwrap();
+        let file = File::parse(&bytes).unwrap();
+        let program = Program::load(&file).unwrap().fast_paths(true);
+        let mut session = program.session().unwrap();
+        let vocab = want.get("vocab").u64() as usize;
+        let ids = |key: &str| -> Vec<i64> {
+            let ids = want.get(key).arr().iter();
+            ids.map(|i| i.u64() as i64).collect()
+        };
+        let (prompt, greedy) = (ids("prompt_ids"), ids("greedy"));
+        // Runs tokens, each with its position and slot, against the logits of
+        // each half.
+        let mut check = |all: &[[i64; 3]], halves: [&[f32]; 2]| {
+            let column = |i: usize| all.iter().map(move |t| t[i]);
+            let shape = [1, all.len()];
+            let tensor = |dtype, data| Tensor {
+                dtype,
+                shape: shape.to_vec(),
+                data,
+            };
+            let i64s = |i| tensor(DType::I64, column(i).flat_map(i64::to_le_bytes).collect());
+            let tokens = column(0).flat_map(|id| (id as i32).to_le_bytes()).collect();
+            let tokens = tensor(DType::I32, tokens);
+            let (positions, slots) = (i64s(1), i64s(2));
+            let feeds = [
+                ("tokens", tokens.view()),
+                ("positions", positions.view()),
+                ("slots", slots.view()),
+            ];
+            let out = session.run(&feeds).unwrap();
+            let logits = f32s(out.at(0).unwrap().data);
+            assert_eq!(logits.len(), all.len() * vocab);
+            for (got, want) in logits.chunks(logits.len() / 2).zip(halves) {
+                let largest = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let d = differ(got, want);
+                assert!(d <= 2e-5 * f64::from(largest), "{arch}: {d}");
+            }
+        };
+        let block = |slot| (0..).zip(&prompt).map(move |(at, id)| [*id, at, slot]);
+        let logits = f32s(&base64(want.get("prompt_logits").str()));
+        check(&block(2).chain(block(0)).collect::<Vec<_>>(), [&logits; 2]);
+        for (i, id) in greedy[..greedy.len() - 1].iter().enumerate() {
+            let at = (prompt.len() + i) as i64;
+            let logits = f32s(&base64(want.get("greedy_logits").arr()[i + 1].str()));
+            check(&[[*id, at, 0], [*id, at, 2]], [&logits; 2]);
+        }
+    }
+}
+
+/// ggml's Q5_0 has no counterpart here; its values fit Q8_0 exactly.
+#[test]
+fn q5_0_becomes_q8_0_of_the_same_values() {
+    let mut r = 5;
+    let mut blocks: Vec<u8> = (0..44).map(|_| next(&mut r, 256) as u8).collect();
+    for block in blocks.chunks_mut(22) {
+        block[..2].copy_from_slice(&[0x00, 0x3C]); // a scale of 1
+    }
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend([1u64, 0].iter().flat_map(|n| n.to_le_bytes())); // tensors, metadata
+    b.extend(1u64.to_le_bytes());
+    b.push(b'w');
+    b.extend(2u32.to_le_bytes());
+    b.extend([32u64, 2].iter().flat_map(|n| n.to_le_bytes()));
+    b.extend(6u32.to_le_bytes()); // Q5_0
+    b.extend(0u64.to_le_bytes());
+    b.resize(b.len().next_multiple_of(32), 0);
+    b.extend(&blocks);
+    b.resize(b.len().next_multiple_of(32), 0);
+    let s = parse(&b).unwrap();
+    let w = &s.tensors[0];
+    assert_eq!((w.dtype, &w.shape[..]), (DType::Q8_0, &[2, 32][..]));
+    assert_eq!(w.data.len(), 2 * 34);
+    for (from, to) in blocks.chunks(22).zip(w.data.chunks(34)) {
+        assert_eq!(to[..2], from[..2]);
+        let high = u32::from_le_bytes(from[2..6].try_into().unwrap());
+        for j in 0..32 {
+            let low = from[6 + j % 16] >> (j / 16 * 4) & 15;
+            let want = i32::from(low) + ((high >> j & 1) << 4) as i32 - 16;
+            assert_eq!(i32::from(to[2 + j] as i8), want, "value {j}");
+        }
     }
 }
 
@@ -364,7 +484,7 @@ fn imported_language_models_match_the_oracle() {
         let prompt_logits = f32s(&base64(want.get("prompt_logits").str()));
         let vocab = want.get("vocab").u64() as usize;
         // How much further than llama.cpp from the oracle 8-bit activations
-        // may be, as for Go's.
+        // may be.
         let slack = match arch {
             "qwen3" | "gemma3" => 1.2,
             "phi3" => 1.3,

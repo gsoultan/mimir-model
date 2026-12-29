@@ -1,6 +1,5 @@
-//! The kernels give the same bits in Go and in Rust: ref/digest_test.go has
-//! the same operands and the same table of digests. Any NaN counts as one
-//! value.
+//! The kernels give the same bits as the Go reference kernels did, whose
+//! digests these are. Any NaN counts as one value.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

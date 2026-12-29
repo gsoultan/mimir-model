@@ -157,6 +157,11 @@ impl Build {
     }
 
     pub fn try_bytes(&self) -> mim::Result<Vec<u8>> {
+        self.bytes_with(|_| {})
+    }
+
+    /// The file, from a writer that `set` has set up.
+    pub fn bytes_with(&self, set: impl Fn(&mut Writer<'_>)) -> mim::Result<Vec<u8>> {
         // A file lists its tensors in order of name.
         let mut order: Vec<usize> = (0..self.tensors.len()).collect();
         order.sort_by_key(|&i| &self.tensors[i].0);
@@ -173,6 +178,7 @@ impl Build {
             .map(|(_, t)| t.shape.iter().map(|&d| d as u64).collect())
             .collect();
         let mut w = Writer::new();
+        set(&mut w);
         for ((name, t), dims) in self.tensors.iter().zip(&dims) {
             w.add_tensor(name, t.dtype, dims, &t.data)?;
         }

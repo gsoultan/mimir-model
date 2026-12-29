@@ -4,7 +4,7 @@ Status: draft. This document defines the metadata section (section kind 2):
 a typed key-value store for everything that is neither a tensor nor part of
 the graph, such as the model name, lineage, the quantization recipe, the
 tokenizer and the chat template. The reference implementation is
-`metadata.go`.
+`rust/src/metadata.rs`.
 
 ## 1. Layout
 

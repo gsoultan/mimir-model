@@ -1,7 +1,6 @@
-//! The compatibility corpus (spec/versioning.md §4): files written by the
-//! Go reference writer at each released version, and what a reader must see
-//! in them. Also checks that this crate's writer reproduces the Go writer's
-//! bytes exactly.
+//! The compatibility corpus (spec/versioning.md §4): files written at each
+//! released version, and what a reader must see in them. Also checks that
+//! this crate's writer writes the same bytes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -143,10 +142,60 @@ fn reader_sees_what_every_released_version_wrote() {
     }
 }
 
-/// Rebuilding a Go-written file from its parts gives the same bytes, so the
-/// two writers agree on layout, padding, ordering and hashes.
+/// The graphs of every released version give the outputs recorded with them,
+/// with the canonical bodies and on the fast paths.
 #[test]
-fn writer_reproduces_the_go_writer_byte_for_byte() {
+fn graphs_run_as_recorded() {
+    let mut ran = 0;
+    for (path, want) in cases() {
+        ran += common::compat::check_runs(&mim::read(&path).unwrap(), &want);
+    }
+    assert!(ran >= 10, "only {ran} runs");
+}
+
+/// `cargo run --example compatgen` writes the corpus of the next release. As
+/// long as the format is that of the last one, it writes the same files.
+#[test]
+fn the_generator_writes_the_last_released_corpus() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("compatgen");
+    let _ = std::fs::remove_dir_all(&dir);
+    common::compat::write(&dir).unwrap();
+    assert!(
+        common::compat::write(&dir).is_err(),
+        "a corpus is not rewritten"
+    );
+    let released = corpus().join("0.2-0.1");
+    for s in common::compat::samples() {
+        let read = |dir: &PathBuf| {
+            let model = mim::read(dir.join(format!("{}.mim", s.name))).unwrap();
+            let text = dir.join(format!("{}.expected.json", s.name));
+            (model, std::fs::read_to_string(text).unwrap())
+        };
+        let ((model, text), (want_model, want_text)) = (read(&dir), read(&released));
+        // The importer has since come to put the ops of its graphs in another
+        // order. The Go one had too, and wrote the same bytes as this one.
+        if s.name != "tiny-llama" {
+            assert!(model == want_model, "{}.mim differs", s.name);
+        }
+        // What is only close to the recorded output has other digits, and the
+        // notes name what made it.
+        let exact = |t: &str| -> Vec<String> {
+            let close = "\"check\": \"close\"";
+            let lines: Vec<&str> = t.lines().collect();
+            let of_close = |i: usize| lines[i].contains("\"data\"") && lines[i + 1].contains(close);
+            (0..lines.len())
+                .filter(|&i| !of_close(i) && !lines[i].contains("\"notes\""))
+                .map(|i| lines[i].to_string())
+                .collect()
+        };
+        assert_eq!(exact(&text), exact(&want_text), "{}", s.name);
+    }
+}
+
+/// Rebuilding a file from its parts gives the same bytes: the writer keeps
+/// the layout, padding, ordering and hashes of the releases.
+#[test]
+fn writer_reproduces_the_releases_byte_for_byte() {
     let mut checked = 0;
     for (path, _) in cases() {
         let bytes = mim::read(&path).unwrap();

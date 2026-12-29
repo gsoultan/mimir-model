@@ -1,6 +1,6 @@
 # ADR 0008: The Go module path follows the repository
 
-Status: accepted. Date: 2026-10.
+Status: superseded by [ADR 0010](0010-rust-only.md). Date: 2026-10.
 
 ## Context
 

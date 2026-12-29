@@ -5,7 +5,8 @@ Status: draft. This document defines the training section (section kind
 training from a file where it stopped. The weights a file holds are the
 model at that point; the training section adds the optimizer, its state,
 its hyperparameters and the progress counters. The reference
-implementation is `training.go`.
+implementation is
+`rust/src/training.rs`.
 
 The key words MUST, SHOULD and MAY are to be interpreted as described in
 RFC 2119.

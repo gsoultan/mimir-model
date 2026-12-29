@@ -2,34 +2,29 @@
 
 ## Running the tests
 
-```
-go test ./...
-go test -race ./...
-go test -run xxx -fuzz FuzzParse -fuzztime 60s .
-```
-
-CI runs `gofmt -l .` (must print nothing), `go vet ./...`, staticcheck,
-`go test -race ./...`, 30 seconds of the fuzzer, and a check that the
-conformance corpus is up to date.
-
-The conformance corpus is generated, never edited by hand:
+In `rust`:
 
 ```
-python3 -m pip install numpy mpmath
-python3 -I tools/gen_conformance.py           # rewrite testdata/conformance
-python3 -I tools/gen_conformance.py --check   # what CI runs
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --release --all-features
+MIM_FUZZ=20 cargo test --release --all-features do_no_harm
 ```
 
-A change to a primitive's semantics or tolerance changes the generator and
-the regenerated corpus in the same commit. If the reference kernels in
-`ref` disagree with the corpus, fix whichever one disagrees with the spec;
-never regenerate the corpus from the Go code. Run the same before
-opening a pull request. A fuzzer crash is saved under `testdata/fuzz`;
-commit the crasher together with the fix.
+CI runs these on Linux, macOS and Windows, the tests also without
+optimizations and without features, and `cargo doc`. The last line tries
+damaged files for 20 times as long as usual, on other files for each number;
+a job does that every night. A file that breaks something goes into
+`testdata`, with a test that reads it, in the same commit as the fix.
+
+The data in `testdata` was made by oracles that share no code with the crate,
+and is not made anew: see [ADR 0010](docs/adr/0010-rust-only.md). If the
+kernels disagree with the conformance corpus, fix whichever one disagrees with
+the spec; never write what the kernels give into the corpus.
 
 ## Changing the spec
 
-The documents under `spec/` are normative. The Go code is the reference
+The documents under `spec/` are normative. The crate is the reference
 implementation of the container and must agree with `spec/container.md`
 constant for constant.
 
@@ -37,9 +32,9 @@ constant for constant.
   primitive, a change of wording that alters what a reader accepts) needs an
   ADR under `docs/adr/`, numbered in sequence, with Context, Decision and
   Consequences sections. Editorial changes do not.
-- A change to `format.go`, `file.go`, `dtype.go` or `errors.go` and the
+- A change to `format.rs`, `file.rs`, `dtype.rs` or `error.rs` and the
   matching change to `spec/container.md` or `spec/dtypes.md` go in the same
-  commit. Add a case to `hostile_test.go` for every new rejection.
+  commit. Add a case to `rust/tests/container.rs` for every new rejection.
 - A proposal for a new primitive must pass the admission rule in
   `spec/primitives.md` section 8: it is admitted only if no composite over
   the existing primitives can express it. Speed is not a reason. Operations
@@ -64,8 +59,8 @@ constant for constant.
 ## Style
 
 Spec prose uses RFC 2119 key words, plain sentences, tables for layouts and
-byte-offset tables for binary structures. Go code is `gofmt`-formatted and
-passes `go vet` and staticcheck with no exceptions.
+byte-offset tables for binary structures. The code is formatted with
+`cargo fmt` and passes clippy with the lints of `rust/Cargo.toml`.
 
 ## License
 

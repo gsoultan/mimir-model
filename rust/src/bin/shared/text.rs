@@ -1,6 +1,6 @@
-//! Text as the Go tools print it.
+//! Text for people to read.
 
-/// A string in quotes, as Go's %q.
+/// A string in quotes, on one line.
 pub fn quote(s: &str) -> String {
     let mut q = String::from("\"");
     for c in s.chars() {

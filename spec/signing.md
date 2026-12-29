@@ -3,7 +3,7 @@
 Status: draft. This document defines the signature section (section kind 6,
 since container 0.3): an Ed25519 signature that tells a reader who produced
 a file and that nothing in it changed since. The reference implementation
-is `sign.go`; `cmd/mim-sign` makes keys, signs files and checks them.
+is `rust/src/sign.rs`; `mim-sign` makes keys, signs files and checks them.
 
 The key words MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT,
 RECOMMENDED, MAY and OPTIONAL are to be interpreted as described in RFC 2119.

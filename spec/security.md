@@ -102,10 +102,10 @@ rejects.
 
 ## 6. Implementation guidance
 
-- Readers SHOULD be fuzzed. The reference repository ships a Go fuzz target,
-  `FuzzParse` in `hostile_test.go`, seeded with the valid sample and the
-  hostile corpus. Run `go test -fuzz FuzzParse -fuzztime 60s`. A reader in
-  another language SHOULD run its own fuzzer against the same seed corpus.
+- Readers SHOULD be fuzzed. The reference reader's tests change valid files of
+  every kind at random; `MIM_FUZZ=100 cargo test --release do_no_harm` in
+  `rust` does so a hundred times as long. A reader in another language
+  SHOULD run its own fuzzer, seeded with the hostile corpus.
 - Readers SHOULD be written in, or isolate parsing in, a memory-safe
   language. A C or C++ reader SHOULD be run under AddressSanitizer in its
   test suite.

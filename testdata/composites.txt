@@ -1,13 +1,12 @@
 # Composites of the standard library on pseudo-random operands, and SHA-256
-# digests (the first 8 bytes) of the results of their canonical bodies. Go
-# (interp/digest_test.go) and Rust (rust/tests/composites.rs) must both give
-# these bits; any NaN counts as one value. On each line:
+# digests (the first 8 bytes) of the results of their canonical bodies.
+# rust/tests/composites.rs must give these bits; any NaN counts as one value.
+# On each line:
 #
 #   name | attributes | inputs | outputs | digests
 #
 # An attribute is key=type:value, an operand dtype:shape, and @n after the
-# shape draws integers below n. Run MIM_UPDATE=1 go test ./interp -run
-# CompositeDigests after adding a line, which may leave its digests out.
+# shape draws integers below n.
 exp.v1 |  | f32:4,50 | f32:4,50 | cec60f6ee758db74
 sigmoid.v1 |  | f32:4,50 | f32:4,50 | 83e8e3b86f17aa46
 silu.v1 |  | f32:4,50 | f32:4,50 | bfb538737d79eb68

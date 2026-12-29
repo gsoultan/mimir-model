@@ -1,6 +1,5 @@
 //! The standard library's composites give the bits of their canonical
-//! bodies: interp/digest_test.go runs those on the same operands and checks
-//! the same digests, in testdata/composites.txt.
+//! bodies, whose digests are in testdata/composites.txt.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,7 +25,6 @@ impl Rand {
         self.0
     }
 
-    /// As digestOperand in Go.
     fn operand(&mut self, spec: &str) -> Tensor {
         let (dt, shape) = typ(spec);
         let mut t = Tensor::zeros(dt, &shape).unwrap();
@@ -172,7 +170,7 @@ fn composites_match_their_canonical_bodies() {
         }
     }
     assert!(cases > 250, "only {cases} cases");
-    // The Go interpreter has no bodies for these; tests/interp.rs has them.
+    // These have no digests; tests/interp.rs has them.
     let only_here = ["log.v1", "log_softmax.v1", "rsqrt.v1", "variance.v1"];
     for key in supported() {
         assert!(

@@ -1,5 +1,4 @@
-//! Times encoding the prose of spec/container.md and decoding it again. The
-//! Go side is `go test -bench Tokenize -run xxx ./tokenizer`.
+//! Times encoding the prose of spec/container.md and decoding it again.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

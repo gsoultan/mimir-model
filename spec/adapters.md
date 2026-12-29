@@ -5,7 +5,8 @@ no model of its own but a change to another one, the base model. The only
 kind of adapter defined so far is LoRA (low-rank adaptation), which
 fine-tunes a large model by training a small pair of matrices next to
 each of some of its weights while the weights themselves stay as they
-are, quantized or not. The reference implementation is `adapter.go`.
+are, quantized or not. The reference implementation is
+`rust/src/adapter.rs`.
 
 The key words MUST, SHOULD and MAY are to be interpreted as described in
 RFC 2119.

@@ -1,5 +1,5 @@
 //! Writes a `.mim` file as GGUF or ONNX, for llama.cpp, ONNX Runtime and the
-//! tools built on them, as the Go tool of the same name does:
+//! tools built on them:
 //!
 //! ```text
 //! mim-export -o model.gguf model.mim
@@ -48,8 +48,7 @@ fn main() -> ExitCode {
 
 type Arguments = (PathBuf, PathBuf, Format);
 
-/// Flags come first, with one dash or two, as Go's tools take them. `None`
-/// asks for help.
+/// Flags come first, with one dash or two. `None` asks for help.
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Arguments>, String> {
     let (mut format, mut out, mut inputs) = (None, None, Vec::new());
     while let Some(arg) = args.next() {

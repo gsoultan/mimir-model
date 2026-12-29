@@ -1,5 +1,4 @@
-//! Signs `.mim` files and checks their signatures (spec/signing.md), as the
-//! Go tool of the same name does:
+//! Signs `.mim` files and checks their signatures (spec/signing.md):
 //!
 //! ```text
 //! mim-sign -keygen name              writes name.key (keep it secret) and name.pub
@@ -87,7 +86,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the arguments as Go's tools take them: flags first, with one dash
+/// Reads the arguments: flags first, with one dash
 /// or two, and a value after `=` or as the next argument. `None` asks for
 /// help.
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Task>> {

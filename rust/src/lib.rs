@@ -6,8 +6,7 @@
 //! `ed25519-dalek`; `remote`, for reading URLs, adds kinetio-http; and `tls`,
 //! for `https` ones, adds `rustls` and `webpki-roots`. The only
 //! `unsafe` is in three small modules: two call the CPU's SHA-256 and vector
-//! instructions, and one maps files into memory, for [`map`]. It is the Rust counterpart of the
-//! Go reference package and reads and writes the same bytes.
+//! instructions, and one maps files into memory, for [`map`].
 //!
 //! ```
 //! use mim::{DType, File, Writer};

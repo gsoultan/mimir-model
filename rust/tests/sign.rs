@@ -19,7 +19,7 @@ fn read(name: &str) -> Vec<u8> {
     mim::read(format!("{ROOT}{name}")).unwrap()
 }
 
-/// `sign_test.go` checks the same digest, and that the signature is of it.
+/// The digest is of what the Go package signed.
 #[test]
 fn the_message_is_the_one_go_signs() {
     let bytes = read("signed.mim");

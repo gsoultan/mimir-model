@@ -3,7 +3,8 @@
 Status: draft. This document defines every element type a mim tensor may
 have: its numeric id, its name, its storage size and, for quantized types,
 the exact byte layout of a block and the exact procedure that turns a block
-into f32 values. The reference implementation is `dtype.go`.
+into f32 values. The reference implementation is
+`rust/src/dtype.rs` and `rust/src/quant.rs`.
 
 The key words MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT,
 RECOMMENDED, MAY and OPTIONAL are to be interpreted as described in RFC 2119.

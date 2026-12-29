@@ -1,5 +1,4 @@
-//! Times whole models, on one thread, on the inputs recorded with them. The
-//! Go side is `go test -bench Models -run xxx ./interp`.
+//! Times whole models, on one thread, on inputs of the recorded shapes.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,7 +25,6 @@ fn main() {
         let load = Instant::now();
         let program = Program::load(&file).unwrap();
         let g = program.graph();
-        // As benchInput in Go.
         let inputs: Vec<(&str, Tensor)> = g
             .main()
             .unwrap()

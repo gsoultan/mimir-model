@@ -1,5 +1,4 @@
-//! LoRA adapter files: the rules of spec/adapters.md, as the Go tests
-//! check them.
+//! LoRA adapter files: the rules of spec/adapters.md.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

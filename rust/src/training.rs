@@ -595,7 +595,7 @@ impl<'t> Encoder<'t> {
         Ok(n as u32)
     }
 
-    /// Interns a string, in order of first use as the Go encoder does.
+    /// Interns a string, in order of first use.
     fn str(&mut self, s: &'t str) -> Result<u32> {
         if let Some(&i) = self.index.get(s) {
             return Ok(i);

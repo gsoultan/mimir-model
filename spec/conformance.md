@@ -13,7 +13,7 @@ RFC 2119.
 The corpus makes the spec, not any one implementation, the source of truth.
 Every expected result is computed from the definitions in
 spec/primitives.md and spec/dtypes.md by an oracle that shares no code with
-the Go reference kernels. A runtime conforms for a primitive when it passes
+the reference kernels. A runtime conforms for a primitive when it passes
 every case of that primitive in the subnormal mode it declares.
 
 The corpus lives in `testdata/conformance/primitives`, one file per
@@ -23,8 +23,9 @@ version.
 
 ## 2. The oracle
 
-`tools/gen_conformance.py` generates the corpus. It needs Python 3, NumPy
-and mpmath, and is deterministic: running it twice gives the same bytes.
+The corpus was generated once and is kept as it is. The oracle was a Python
+program on NumPy and mpmath, `tools/gen_conformance.py` at the tag v0.5.4 of
+this repository, which writes the same bytes each time it is run.
 
 - Operations listed as exact in spec/primitives.md section 3.5 are evaluated
   in rational arithmetic, so the reference is the exact result.
@@ -38,9 +39,6 @@ and mpmath, and is deterministic: running it twice gives the same bytes.
   truncated or saturated as the primitive requires.
 - Block-dtype decoders follow the ordered f32 procedures of spec/dtypes.md
   section 3 in NumPy float32 arithmetic.
-
-`python3 -I tools/gen_conformance.py --check` regenerates the corpus in
-memory and fails when the committed files differ; CI runs it.
 
 ## 3. File format
 
@@ -123,21 +121,11 @@ elsewhere; the flush-mode results flush every subnormal float input and
 output of the float-class dtypes to a zero of the same sign (`exp2` flushes
 to `+0`). A conformance report MUST state the mode per float dtype.
 
-## 7. Using the corpus from Go
+## 7. Using the corpus
 
-The `conformance` package loads the corpus and checks results:
-
-```go
-cases, err := conformance.LoadDir("testdata/conformance/primitives")
-report := conformance.Run(cases, myRuntime.EvalPrimitive, conformance.IEEE)
-for _, f := range report.Failures {
-    fmt.Println(f)
-}
-```
-
-`Run` recovers from a panic in the runtime and reports it as a failure of
-the case. The reference kernels in package `ref` pass every case in IEEE
-mode.
+A runtime in any language reads the JSON files and checks itself as sections
+3 to 6 say. `rust/tests/conformance.rs` is an example: it runs the reference
+kernels, `mim::kernels::eval`, on every case in IEEE mode, all of which pass.
 
 ## 8. Scope of version 1
 

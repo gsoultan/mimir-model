@@ -7,9 +7,7 @@
 //!
 //! The prompt is run through the graph in one step, then each new token in
 //! one of its own. The most likely token is chosen, or with `-temp` one is
-//! drawn from the 40 most likely. The flags are those of the Go tool of the
-//! same name, `-threads`, `-cache` and
-//! `-mmap`. The model can also be at an `http://`,
+//! drawn from the 40 most likely. The model can also be at an `http://`,
 //! `https://` or `s3://` URL, of which only what the graph uses is fetched,
 //! or the whole once with `-cache`.
 
@@ -91,7 +89,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the arguments as Go's tools take them: with one dash or two, and a
+/// Reads the arguments: with one dash or two, and a
 /// value after `=` or as the next argument. `None` asks for help.
 fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
     let mut o = Options {

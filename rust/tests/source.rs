@@ -7,6 +7,8 @@
     clippy::indexing_slicing
 )]
 
+mod common;
+
 use mim::interp::Until;
 use mim::remote::{Check, Options, Remote, Source};
 use mim::{Code, File};
@@ -33,7 +35,7 @@ impl Source for Memory {
 }
 
 #[test]
-fn damaged_files_and_claims_are_refused() {
+fn damaged_files_do_no_harm() {
     let until = Until::default();
     let good = model();
     let read =
@@ -50,7 +52,8 @@ fn damaged_files_and_claims_are_refused() {
     assert_eq!(e.code(), Code::OverBudget);
     // A file that parses is read in full, whatever its bytes are; another is
     // refused, though a file with two faults may be refused for the other.
-    let mut r = 1u64;
+    let (times, other) = common::fuzz();
+    let mut r = 1u64 ^ other << 8;
     let mut next = |n: usize| {
         r = r
             .wrapping_mul(6364136223846793005)
@@ -59,7 +62,7 @@ fn damaged_files_and_claims_are_refused() {
     };
     let head = File::parse(&good).unwrap().preamble().data_offset as usize;
     let mut kept = 0;
-    for _ in 0..3000 {
+    for _ in 0..3000 * times {
         let mut b = good.clone();
         for _ in 0..1 + next(3) {
             let n = if next(2) == 0 { 200 } else { head };

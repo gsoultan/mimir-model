@@ -825,7 +825,7 @@ fn sorting_order() {
     assert_eq!(sorted(&x, vec![int("axis", 0)]), [0, 1, 2, 2, 1, 0]);
 }
 
-/// The composites Go's interpreter has no body for, against f64 arithmetic
+/// The composites that `composites.rs` has no digests for, against f64 arithmetic
 /// within the bounds of spec/stdlib.md.
 #[test]
 fn composites_only_here_keep_their_bounds() {
@@ -1006,6 +1006,36 @@ fn whole_graphs_match_their_ops_one_by_one() {
     }
 }
 
+/// Every op without inputs, and with only one: an error, or a result, but no
+/// panic.
+#[test]
+fn ops_without_inputs_do_no_harm() {
+    let mut keys: Vec<Vec<AttrBuf>> = vec![vec![]];
+    keys.extend(supported().iter().map(|key| named(key, vec![])));
+    let mut refused = 0;
+    for code in 1..=Opcode::CALL.0 {
+        for attrs in &keys[usize::from(code == Opcode::CALL.0)..] {
+            for shape in [&[][..], &[0], &[2, 3], &[1, 2, 4, 4]] {
+                for given in [0, 1] {
+                    let mut b = Build::new();
+                    let x = b.input(0, "x", F, shape);
+                    let inputs = &[x][..given];
+                    let out = b.op(0, Opcode(code), inputs, (F, shape), attrs.clone());
+                    b.output(0, "y", out);
+                    let Ok(bytes) = b.try_bytes() else { continue };
+                    let done = run_any(&bytes, false);
+                    assert_eq!(run_any(&bytes, true).is_ok(), done.is_ok());
+                    refused += usize::from(done.is_err());
+                }
+            }
+            if code != Opcode::CALL.0 {
+                break;
+            }
+        }
+    }
+    assert!(refused > 200, "{refused}");
+}
+
 /// Damages the graphs of real models, and runs what still loads: it may
 /// fail, but not panic, hang or take memory beyond its budget.
 #[test]
@@ -1023,9 +1053,8 @@ fn damaged_graphs_do_no_harm() {
         .map(|m| mim::read(format!("{root}{m}")).unwrap())
         .collect();
     files.push(loops().bytes());
-    // MIM_FUZZ=1000 tries that many times more, on other graphs.
-    let times = std::env::var("MIM_FUZZ").map_or(1, |v| v.parse().unwrap());
-    let mut r = Rand(0x9E37_79B9_7F4A_7C15 ^ (times as u64 - 1));
+    let (times, other) = common::fuzz();
+    let mut r = Rand(0x9E37_79B9_7F4A_7C15 ^ other);
     let (mut ran, mut failed) = (0, HashMap::new());
     for bytes in &files {
         let file = File::parse(bytes).unwrap();
