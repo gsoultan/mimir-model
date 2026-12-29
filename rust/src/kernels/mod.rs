@@ -7,12 +7,15 @@
 //! The kernels run in IEEE mode for every float dtype: subnormals are never
 //! flushed (section 3.4). Every result is the same on every platform.
 
+pub(crate) mod attention;
 mod cast;
 pub(crate) mod composite;
 pub(crate) mod conv;
+mod dense;
 mod elementwise;
 pub(crate) mod fast;
 mod movement;
+pub(crate) mod quantized;
 mod reduce;
 pub(crate) mod transformer;
 mod walk;

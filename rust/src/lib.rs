@@ -5,7 +5,7 @@
 //! features, off by default, add some: `sign`, for signatures, adds
 //! `ed25519-dalek`; `remote`, for reading URLs, adds kinetio-http; and `tls`,
 //! for `https` ones, adds `rustls` and `webpki-roots`. The only
-//! `unsafe` is in three small modules: two call the CPU's SHA-256 and vector
+//! `unsafe` is in three modules: two call the CPU's SHA-256, vector and matrix
 //! instructions, and one maps files into memory, for [`map`].
 //!
 //! ```
@@ -30,7 +30,8 @@
 //! allocate nothing.
 
 // `unsafe` is denied everywhere except `sha256_hw` and `simd`, which opt in
-// to reach the CPU's SHA and vector instructions, and `map`, to map files.
+// to reach the CPU's SHA, vector and matrix instructions, and `map`, to map
+// files.
 // They say why each use is sound.
 #![deny(unsafe_code)]
 
@@ -56,6 +57,8 @@ mod map;
 mod math;
 pub mod metadata;
 mod quant;
+#[cfg(test)]
+mod random;
 pub mod remote;
 mod sha256;
 mod sha256_hw;

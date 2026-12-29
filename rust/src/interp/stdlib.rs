@@ -4,6 +4,7 @@
 use super::plan::{Builder, PlanAttr, Turns, Work, T};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Opcode};
+use crate::kernels::attention::{self, Attention};
 use crate::kernels::composite::{sortable, Conv, Linear, Tolerance};
 use crate::kernels::conv::Fast;
 use crate::kernels::transformer::{self, Gate};
@@ -1172,7 +1173,7 @@ impl Builder<'_, '_> {
         }
         let cd = compute(q0.dtype);
         if self.prog.fast && q0.dtype == DType::F32 {
-            let attention = transformer::Attention {
+            let attention = Attention {
                 scale: scale as f32,
                 causal,
                 softcap: softcap as f32,
@@ -1185,7 +1186,7 @@ impl Builder<'_, '_> {
             };
             let mut all = vec![q0];
             for t in [k0, v0] {
-                let is = transformer::is_cell(t.dtype);
+                let is = attention::is_cell(t.dtype);
                 all.push(if is { t } else { self.cast(t, cd)? });
             }
             if let Some(&m) = inputs.get(3) {

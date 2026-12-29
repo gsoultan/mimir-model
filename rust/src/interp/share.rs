@@ -17,11 +17,13 @@ use super::plan::{Place, Plan, Step, Work, T};
 use super::{Program, Session, MAX_INPUTS};
 use crate::error::{bail, Code, Error, Result};
 use crate::graph::Opcode;
-use crate::kernels::composite::{self, sized, Activations, Conv, Linear, Tick};
+use crate::kernels::attention::{self, Attention};
+use crate::kernels::composite::{self, sized, Common, Conv, Linear, Tick};
 use crate::kernels::conv::{self, Fast, With, MAX_THEN};
-use crate::kernels::transformer::{self, Attention, Gate};
+use crate::kernels::transformer::{self, Gate};
 use crate::simd::Level;
 use crate::tensor::{TensorMut, TensorRef};
+use crate::DType;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -118,9 +120,14 @@ impl Cut {
                 (Kernel::Linear(*l), l.n, composite::PIECE, work)
             }
             Work::Attention(a) => {
-                let heads = elems / (a.queries * a.dv).max(1);
-                let work = product(&[heads, a.queries, a.keys, a.d.saturating_add(a.dv)]) / 8;
-                (Kernel::Attention(*a), heads, 1, work)
+                let rows = elems / a.dv.max(1);
+                let work = product(&[rows, a.keys, a.d.saturating_add(a.dv)]) / 32;
+                (
+                    Kernel::Attention(*a),
+                    rows,
+                    a.together().min(a.queries),
+                    work,
+                )
             }
             // Eight elements at a time.
             Work::Gated(g) => (Kernel::Gated(*g), elems.div_ceil(8), 1, elems),
@@ -181,16 +188,34 @@ impl Cut {
         self.units.div_ceil(self.each)
     }
 
+    /// Works out what all of the units need.
+    fn prepare(&self, run: &super::Run<'_, '_>, level: Level, to: &mut Common) -> Result<()> {
+        let [x, y, _, mask, ..] = self.inputs.each_ref();
+        match (&self.kernel, x, y) {
+            (Kernel::Linear(l), Some(x), Some(w)) => {
+                l.prepare([&run.tensor(x), &run.tensor(w)], level, &mut to.acts)
+            }
+            (Kernel::Attention(a), ..) => {
+                let mask = mask.as_ref().map(|m| run.tensor(m));
+                a.look(mask.as_ref(), &mut to.shown)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Grows a thread's memory to what computing any of the units needs.
     fn ready(&self, own: &mut Own) -> Result<()> {
         match &self.kernel {
             Kernel::FastConv(c, _) => c.ready(&mut own.conv)?,
             Kernel::Linear(l) => {
-                sized(&mut own.floats, l.room(self.each)?)?;
+                let w = self.inputs.get(1).and_then(|w| *w);
+                l.ready(
+                    self.each,
+                    w.map_or(DType::F32, |w| w.dtype),
+                    &mut own.linear,
+                )?;
             }
-            Kernel::Attention(a) => {
-                sized(&mut own.floats, a.room()?)?;
-            }
+            Kernel::Attention(a) => a.ready(&mut own.attention)?,
             _ => {}
         }
         sized(&mut own.bytes, self.each * self.bytes)?;
@@ -226,8 +251,9 @@ impl Cut {
             let count = self.each.min(units.end - first);
             if let Kernel::Linear(l) = &self.kernel {
                 let rows = (first, count);
-                let from = l.part(rows, [x, y], &lent.acts, level, &mut own.floats, tick)?;
-                put(&|out| l.put(rows, from, out));
+                let acts = &lent.common.acts;
+                let from = l.part(rows, [x, y], acts, level, &mut own.linear, tick)?;
+                put(&|out| l.put(rows, &from, level, out));
                 continue;
             }
             // What these have of a tensor as long as the output; the last
@@ -250,9 +276,14 @@ impl Cut {
                 Kernel::Matmul => composite::matmul(first, x, y, &mut to, tick)?,
                 Kernel::Conv(c) => composite::conv2d(c, first, x, y, &mut to, tick)?,
                 Kernel::Attention(a) => {
-                    let (mask, floats) = (fourth.then_some(mask), &mut own.floats);
-                    let qkv = [x, y, z];
-                    transformer::attention((a, first), qkv, mask, level, &mut to, floats, tick)?;
+                    let operands = attention::Operands {
+                        q: x,
+                        k: y,
+                        v: z,
+                        mask: fourth.then_some(mask),
+                        shown: &lent.common.shown,
+                    };
+                    a.run(first, &operands, level, &mut to, &mut own.attention, tick)?;
                 }
                 Kernel::Gated(g) => {
                     tick()?;
@@ -282,8 +313,9 @@ fn cut<'t>(t: &TensorRef<'t>, (from, to): (usize, usize)) -> &'t [u8] {
 /// Working memory of a thread.
 #[derive(Debug, Default)]
 struct Own {
-    floats: Vec<f32>,
+    attention: attention::Own,
     bytes: Vec<u8>,
+    linear: composite::Own,
     conv: conv::Own,
 }
 
@@ -295,7 +327,7 @@ struct Lent {
     plan: Option<Arc<Plan>>,
     bufs: Vec<Vec<u8>>,
     vars: Vec<Vec<u8>>,
-    acts: Activations,
+    common: Common,
     /// Copies of the operands that are inputs of the run.
     given: [Vec<u8>; MAX_INPUTS],
     /// Where the output goes.
@@ -533,15 +565,10 @@ impl<'p, 'a> Workers<'p, 'a> {
 
     fn shared(&self, cut: &Cut, run: &mut super::Run<'_, '_>) -> Result<()> {
         let write = || self.lent.write().unwrap_or_else(PoisonError::into_inner);
-        if let Kernel::Linear(l) = &cut.kernel {
-            let [x, w, ..] = &cut.inputs;
-            if let (Some(x), Some(w)) = (x, w) {
-                let mut acts = std::mem::take(&mut run.scratch.acts);
-                let done = l.prepare([&run.tensor(x), &run.tensor(w)], self.prog.level, &mut acts);
-                run.scratch.acts = acts;
-                done?;
-            }
-        }
+        let mut common = std::mem::take(&mut run.scratch.common);
+        let done = cut.prepare(run, self.prog.level, &mut common);
+        run.scratch.common = common;
+        done?;
         // Here rather than by each thread, whose turn to compute this may
         // come only in a later run, which allocates nothing.
         for own in &self.own {
@@ -603,7 +630,7 @@ impl Lent {
     fn swap(&mut self, run: &mut super::Run<'_, '_>) {
         std::mem::swap(&mut self.bufs, run.bufs);
         std::mem::swap(&mut self.vars, run.vars);
-        std::mem::swap(&mut self.acts, &mut run.scratch.acts);
+        std::mem::swap(&mut self.common, &mut run.scratch.common);
     }
 
     /// Exchanges the buffer of the output with `out`: it is written while the

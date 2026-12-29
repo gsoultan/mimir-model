@@ -8,13 +8,15 @@
 //! rounded to the computation dtype, summed in f64 in index order, and the
 //! sum is rounded once.
 
+use super::attention::{self, Shown};
 use super::conv;
 use super::elementwise::{with_float, with_int};
 use super::fast;
 use super::movement;
+use super::quantized;
 use super::walk::{broadcast_strides, run, run_mut, Bf16, Elem, Float, Walk, F16};
 use crate::error::{bail, Result};
-use crate::simd::Level;
+use crate::simd::{Job, Level, Simd, Tile};
 use crate::tensor::{TensorMut, TensorRef};
 use crate::DType;
 
@@ -27,10 +29,19 @@ pub(crate) type Tick<'t> = &'t dyn Fn() -> Result<()>;
 /// Working memory of the kernels, kept from run to run.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
-    pub(crate) floats: Vec<f32>,
+    pub(crate) attention: attention::Own,
     keys: Vec<(u64, usize)>,
-    pub(crate) acts: Activations,
+    pub(crate) common: Common,
+    pub(crate) linear: Own,
     pub(crate) conv: conv::Own,
+}
+
+/// What is worked out once for a step, before its parts are computed.
+#[derive(Debug, Default)]
+pub(crate) struct Common {
+    pub(crate) acts: Activations,
+    /// What the rows of an attention's mask show.
+    pub(crate) shown: Vec<Shown>,
 }
 
 /// The activations of a [`Linear`], as its fast paths take them.
@@ -39,6 +50,26 @@ pub(crate) struct Activations {
     x: Vec<f32>,
     /// The same rounded to 8 bits, if they are.
     round: fast::Acts,
+    /// The same for `quantized`.
+    blocks: quantized::Acts,
+}
+
+/// Working memory of a [`Linear`].
+#[derive(Debug, Default)]
+pub(crate) struct Own {
+    floats: Vec<f32>,
+    tiles: Vec<Tile>,
+    bench: Vec<quantized::Bench>,
+}
+
+/// Some rows of the products of a [`Linear`], as they were computed.
+#[derive(Debug)]
+pub(crate) struct Part<'a> {
+    /// Those with the first rows of x, in tiles that have 16 of them, by 16
+    /// rows of w: first those with the first 16 rows of w.
+    tiles: &'a [Tile],
+    /// Those with the others: for each row of w an element for each.
+    rest: &'a [f32],
 }
 
 /// `v` as `n` elements, grown if need be.
@@ -207,20 +238,23 @@ impl Linear {
         if out.data.is_empty() {
             return Ok(());
         }
-        self.prepare([x, w], level, &mut scratch.acts)?;
+        self.prepare([x, w], level, &mut scratch.common.acts)?;
+        self.ready(PIECE.min(self.n), w.dtype, &mut scratch.linear)?;
         for first in (0..self.n).step_by(PIECE) {
             let rows = (first, PIECE.min(self.n - first));
-            let y = self.part(
-                rows,
-                [x, w],
-                &scratch.acts,
-                level,
-                &mut scratch.floats,
-                tick,
-            )?;
-            self.put(rows, y, out.data);
+            let (acts, own) = (&scratch.common.acts, &mut scratch.linear);
+            let y = self.part(rows, [x, w], acts, level, own, tick)?;
+            self.put(rows, &y, level, out.data);
         }
         Ok(())
+    }
+
+    /// Whether the products are those of `quantized`.
+    fn by_blocks(&self, w: DType) -> bool {
+        match self.tolerance {
+            Tolerance::Rounded(block) => quantized::takes(w, block) && self.k.is_multiple_of(block),
+            _ => false,
+        }
     }
 
     /// Readies the activations for [`Linear::part`].
@@ -233,6 +267,9 @@ impl Linear {
         if self.tolerance == Tolerance::Exact {
             return Ok(());
         }
+        if self.by_blocks(w.dtype) {
+            return to.blocks.set(level, x.data, self.k, w.dtype);
+        }
         let xs = sized(&mut to.x, x.data.len() / 4)?;
         fast::load(x.data, xs);
         match self.tolerance {
@@ -243,37 +280,78 @@ impl Linear {
         }
     }
 
-    /// The f32s that [`Linear::part`] needs for `count` rows.
-    pub(crate) fn room(&self, count: usize) -> Result<usize> {
+    /// The tiles and the f32s that [`Linear::part`] needs for `count` rows.
+    fn room(&self, count: usize, w: DType) -> Result<[usize; 2]> {
         let (k, rows) = (self.k, self.rows);
-        let tiles = match self.tolerance {
-            Tolerance::Exact => 1 + LANES,
-            _ => 1,
+        let size = if self.by_blocks(w) {
+            quantized::room(count, rows)
+                .and_then(|[t, rest]| Some([t, k.checked_mul(2)?.checked_add(rest)?]))
+        } else {
+            let tiles = match self.tolerance {
+                Tolerance::Exact => 1 + LANES,
+                _ => 1,
+            };
+            let rest = count.checked_mul(rows);
+            rest.and_then(|n| Some([0, k.checked_mul(tiles)?.checked_add(n)?]))
         };
-        let size = count.checked_mul(rows);
-        match size.and_then(|n| k.checked_mul(tiles)?.checked_add(n)) {
+        match size {
             Some(n) => Ok(n),
             None => bail!(Overflow, "linear: {rows} rows of {k} features"),
         }
     }
 
-    /// The products with rows `first..first + count` of w: a row of them
-    /// for each, with an element for each row of x.
+    /// Grows a thread's memory to what [`Linear::part`] needs for `count`
+    /// rows.
+    pub(crate) fn ready(&self, count: usize, w: DType, own: &mut Own) -> Result<()> {
+        let [tiles, floats] = self.room(count, w)?;
+        sized(&mut own.tiles, tiles)?;
+        sized(&mut own.floats, floats)?;
+        sized(&mut own.bench, usize::from(self.by_blocks(w)))?;
+        Ok(())
+    }
+
+    /// The products with rows `first..first + count` of w.
     pub(crate) fn part<'f>(
         &self,
         (first, count): (usize, usize),
         [x, w]: [&TensorRef<'_>; 2],
         acts: &Activations,
         level: Level,
-        floats: &'f mut Vec<f32>,
+        own: &'f mut Own,
         tick: Tick<'_>,
-    ) -> Result<&'f [f32]> {
+    ) -> Result<Part<'f>> {
         let (k, rows) = (self.k, self.rows);
         let exact = self.tolerance == Tolerance::Exact;
-        let floats = sized(floats, self.room(count)?)?;
+        let [tiles, floats] = self.room(count, w.dtype)?;
+        let tiles = sized(&mut own.tiles, tiles)?;
+        let floats = sized(&mut own.floats, floats)?;
+        let row_bytes = w.data.len() / self.n.max(1);
+        let from = |first: usize| w.data.get(first * row_bytes..).unwrap_or(&[]);
+        if self.by_blocks(w.dtype) {
+            tick()?;
+            let (work, rest) = floats.split_at_mut(2 * k);
+            if let [bench] = sized(&mut own.bench, 1)? {
+                level.with_tiles().run(quantized::Multiply {
+                    p: quantized::Product {
+                        dtype: w.dtype,
+                        row_bytes,
+                        w: from(first),
+                        count,
+                        acts: &acts.blocks,
+                        x: x.data,
+                    },
+                    bench,
+                    rows: work,
+                    to: quantized::Products {
+                        tiles: &mut *tiles,
+                        rest: &mut *rest,
+                    },
+                });
+            }
+            return Ok(Part { tiles, rest });
+        }
         let (y, rest) = floats.split_at_mut(count * rows);
         let (row, tile) = rest.split_at_mut(k);
-        let row_bytes = w.data.len() / self.n.max(1);
         for (i, y) in y.chunks_mut((PIECE * rows).max(1)).enumerate() {
             tick()?;
             let first = first + i * PIECE;
@@ -285,7 +363,7 @@ impl Linear {
                 dtype: w.dtype,
                 k,
                 row_bytes,
-                w: w.data.get(first * row_bytes..).unwrap_or(&[]),
+                w: from(first),
                 x: acts.x.get(..k * rows).unwrap_or(&[]),
                 acts: match self.tolerance {
                     Tolerance::Rounded(_) if fast::has_bytes(w.dtype) => Some(&acts.round),
@@ -294,7 +372,7 @@ impl Linear {
             };
             level.run(fast::Multiply { p: &p, row, y });
         }
-        Ok(y)
+        Ok(Part { tiles, rest: y })
     }
 
     /// At most `LANES` rows of products as the canonical body forms them.
@@ -335,12 +413,80 @@ impl Linear {
     }
 
     /// Puts what [`Linear::part`] gave where it belongs.
-    pub(crate) fn put(&self, (first, count): (usize, usize), from: &[f32], out: &mut [u8]) {
-        let rows = self.rows.max(1);
-        for (i, y) in out.chunks_exact_mut(self.n.max(1) * 4).enumerate() {
-            let y = run_mut(y, 4, first, count).chunks_exact_mut(4);
-            for (y, s) in y.zip(from.iter().skip(i).step_by(rows)) {
-                s.put(y);
+    pub(crate) fn put(
+        &self,
+        (first, count): (usize, usize),
+        from: &Part<'_>,
+        level: Level,
+        out: &mut [u8],
+    ) {
+        level.run(Put {
+            from,
+            first,
+            count,
+            rows: self.rows,
+            n: self.n.max(1),
+            out: out.as_chunks_mut().0,
+        });
+    }
+}
+
+/// See [`Linear::put`].
+struct Put<'a> {
+    from: &'a Part<'a>,
+    /// The first of the columns to set, and how many there are.
+    first: usize,
+    count: usize,
+    /// Rows of the output, and elements of each.
+    rows: usize,
+    n: usize,
+    out: &'a mut [[u8; 4]],
+}
+
+/// How many rows ahead of the one it writes [`Put`] asks for. They are far
+/// apart, so the CPU does not see by itself what comes next.
+const SOON: usize = 8;
+
+impl Job for Put<'_> {
+    type Out = ();
+
+    #[inline(always)]
+    fn run<S: Simd>(self, s: S) {
+        let Part { tiles, rest } = self.from;
+        let (n, count) = (self.n, self.count);
+        let groups = tiles.len() / count.div_ceil(16).max(1);
+        let grouped = self.rows.min(groups * 16);
+        for i in 0..grouped {
+            let at = i * n + self.first;
+            if let Some(y) = self.out.get(at + SOON * n..at + SOON * n + count) {
+                s.prefetch(y.as_flattened());
+            }
+            let y = self.out.get_mut(at..at + count).unwrap_or(&mut []);
+            for (pack, y) in y.chunks_mut(16).enumerate() {
+                let t = tiles.get(pack * groups + i / 16);
+                let Some(x) = t.and_then(|t| t.0.get(i % 16)) else {
+                    continue;
+                };
+                if y.len() == 16 {
+                    let lanes = y.chunks_exact_mut(S::WIDTH).zip(x.chunks_exact(S::WIDTH));
+                    for (y, x) in lanes {
+                        if let Some(x) = s.wide(x) {
+                            s.put_le(x, y);
+                        }
+                    }
+                    continue;
+                }
+                for (y, x) in y.iter_mut().zip(x) {
+                    *y = x.to_le_bytes();
+                }
+            }
+        }
+        let left = (self.rows - grouped).max(1);
+        for i in 0..self.rows - grouped {
+            let at = (grouped + i) * n + self.first;
+            let y = self.out.get_mut(at..at + count).unwrap_or(&mut []);
+            for (y, x) in y.iter_mut().zip(rest.iter().skip(i).step_by(left)) {
+                *y = x.to_le_bytes();
             }
         }
     }
@@ -658,4 +804,64 @@ pub(crate) fn divide_freqs(
             Ok(())
         }, else bail!(InvalidOp, "rope: unsupported dtype {}", to.name()))
     }, else bail!(InvalidOp, "rope: unsupported dtype {}", factors.dtype.name()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::random::{bytes, Rand};
+
+    /// Every product comes to its place, by any vectors, whether it is in a
+    /// tile or not, and nothing else changes.
+    #[test]
+    fn products_are_put_in_place() {
+        let mut r = Rand(0x0123_4567_89AB_CDEF);
+        for case in 0..400 {
+            let (n, rows) = (r.upto(90), r.upto(70));
+            let first = r.upto(n) - 1;
+            let count = r.upto(n - first);
+            // The rows of x that are in tiles, then those that are not.
+            let groups = r.upto(rows.div_ceil(16) + 1) - 1;
+            let grouped = rows.min(16 * groups);
+            let tiles: Vec<Tile> = (0..count.div_ceil(16) * groups)
+                .map(|_| {
+                    let mut t = Tile([[0.0; 16]; 16]);
+                    t.0.as_flattened_mut().copy_from_slice(&r.floats(256));
+                    t
+                })
+                .collect();
+            let rest = r.floats(count * (rows - grouped));
+            let before = r.floats(n * rows);
+            let mut want = before.clone();
+            for i in 0..rows {
+                for j in 0..count {
+                    want[i * n + first + j] = if i < grouped {
+                        tiles[j / 16 * groups + i / 16].0[i % 16][j % 16]
+                    } else {
+                        rest[j * (rows - grouped) + i - grouped]
+                    };
+                }
+            }
+            let linear = Linear {
+                n,
+                k: 1,
+                rows,
+                tolerance: Tolerance::Close,
+            };
+            let from = Part {
+                tiles: &tiles,
+                rest: &rest,
+            };
+            for level in Level::all() {
+                let mut out = bytes(&before);
+                linear.put((first, count), &from, level, &mut out);
+                assert!(
+                    out == bytes(&want),
+                    "case {case}, {level:?}: {count} of {n} columns from {first}, \
+                     {grouped} of {rows} rows in tiles"
+                );
+            }
+        }
+    }
 }
