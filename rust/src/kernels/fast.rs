@@ -3,9 +3,10 @@
 //! composite's tolerance rather than to its body's exact bits.
 //!
 //! The results are still reproducible: the order of every sum is fixed by
-//! the code, not by the CPU, and no multiply and add is ever fused here, so
-//! each CPU and any number of threads give the same bits. Those of
-//! convolutions, in [`super::conv`], always are.
+//! the code, not by the CPU, and whether a multiply and an add are fused too,
+//! so each CPU and any number of threads give the same bits. Here they never
+//! are. In [`super::conv`], [`super::quantized`] and [`super::attention`]
+//! they always are, with or without an instruction for it.
 
 use super::composite::sized;
 use super::walk::Elem;
@@ -458,7 +459,7 @@ pub(super) fn dot<S: Simd>(s: S, a: &[f32], b: impl Cells) -> f32 {
 /// f32, summed in f64. For rows whose fast sum is not finite, where only
 /// this order tells an infinity from an overflow on the way.
 #[cold]
-fn dot_exact(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot_exact(a: &[f32], b: &[f32]) -> f32 {
     let s: f64 = a.iter().zip(b).map(|(a, b)| f64::from(a * b)).sum();
     s as f32
 }

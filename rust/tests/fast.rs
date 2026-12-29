@@ -52,6 +52,19 @@ fn f32t(shape: &[usize], v: &[f32]) -> Tensor {
     }
 }
 
+/// A tensor in f16 or bf16.
+fn halves(dt: DType, shape: &[usize], v: &[f32]) -> Tensor {
+    let half = match dt {
+        DType::F16 => mim::f32_to_f16,
+        _ => mim::f32_to_bf16,
+    };
+    Tensor {
+        dtype: dt,
+        shape: shape.to_vec(),
+        data: v.iter().flat_map(|x| half(*x).to_le_bytes()).collect(),
+    }
+}
+
 /// Decodes a tensor.
 fn values(t: &Tensor) -> Vec<f32> {
     let mut v = vec![0.0; t.shape.iter().product()];
@@ -111,12 +124,10 @@ fn weights(r: &mut Rand, dt: DType, n: usize, k: usize) -> Tensor {
             if dt == DType::F32 {
                 return f32t(&[n, k], &v);
             }
-            if dt == DType::F16 {
-                let v = v.iter().flat_map(|x| mim::f32_to_f16(*x).to_le_bytes());
-                t.data = v.collect();
-            } else {
-                mim::quantize(dt, &v, &mut t.data).unwrap();
+            if matches!(dt, DType::F16 | DType::BF16) {
+                return halves(dt, &[n, k], &v);
             }
+            mim::quantize(dt, &v, &mut t.data).unwrap();
             return t;
         }
     };
@@ -152,6 +163,7 @@ fn products() {
     let dtypes = [
         (DType::F32, 1),
         (DType::F16, 1),
+        (DType::BF16, 1),
         (DType::Q8_0, 32),
         (DType::Q4_0, 32),
         (DType::AFFINE4_G64, 64),
@@ -164,7 +176,10 @@ fn products() {
             1 => 1 + r.below(100),
             _ => unit * (1 + r.below(768 / unit)),
         };
-        let (n, m) = (1 + r.below(70), 1 + r.below(6));
+        // A few rows of x or, now and then, enough to be multiplied together.
+        let most = if r.below(4) == 0 { 40 } else { 6 };
+        let m = 1 + r.below(most);
+        let n = 1 + r.below(70);
         let w = weights(&mut r, dt, n, k);
         // Rows of very different sizes, some with values that cannot be
         // rounded to 8 bits, and blocks of zeros.
@@ -342,23 +357,23 @@ fn attention() {
     for case in 0..300 {
         let (batch, groups, hkv) = (1 + r.below(2), 1 + r.below(3), 1 + r.below(3));
         let hq = groups * hkv;
-        let (tk, d) = (1 + r.below(80), 1 + r.below(72));
+        let (tk, d) = (1 + r.below(100), 1 + r.below(72));
         let dv = if r.below(2) == 0 { d } else { 1 + r.below(150) };
-        let tq = 1 + r.below(tk.min(9));
+        // A few queries, as when a model writes, or as many as when it reads.
+        let most = if r.below(4) == 0 { tk } else { tk.min(9) };
+        let tq = 1 + r.below(most);
         let causal = r.below(2) == 0;
         let softcap = if r.below(4) == 0 { 30.0 } else { 0.0 };
         let scale = [1.0 / (d as f64).sqrt(), 0.7][r.below(2)];
         let q = r.floats(batch * hq * tq * d, 1.0);
-        let half = r.below(2) == 0;
+        let dt = [DType::F32, DType::F16, DType::BF16][r.below(3)];
         let cells = |r: &mut Rand, d: usize| {
             let shape = [batch, hkv, tk, d];
             let v = r.floats(batch * hkv * tk * d, 1.0);
-            let mut t = f32t(&shape, &v);
-            if half {
-                t.dtype = DType::F16;
-                let b = v.iter().flat_map(|x| mim::f32_to_f16(*x).to_le_bytes());
-                t.data = b.collect();
-            }
+            let t = match dt {
+                DType::F32 => f32t(&shape, &v),
+                _ => halves(dt, &shape, &v),
+            };
             let v = values(&t);
             (t, v)
         };

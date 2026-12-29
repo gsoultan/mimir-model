@@ -834,12 +834,12 @@ impl<const M: usize> Strip<'_, M> {
             };
             *to = w;
         }
-        let mut sums = [[s.spread(0.0); V]; M];
+        let mut sums = [[s.splat(0.0); V]; M];
         for (i, at) in self.at.iter().enumerate() {
             let Some(x) = x.get(*at..*at + width) else {
                 return;
             };
-            let mut lanes = [s.spread(0.0); V];
+            let mut lanes = [s.splat(0.0); V];
             for (lane, x) in lanes.iter_mut().zip(x.chunks_exact(S::WIDTH)) {
                 if let Some(x) = s.wide(x) {
                     *lane = x;
@@ -849,7 +849,7 @@ impl<const M: usize> Strip<'_, M> {
                 let Some(w) = w.get(i) else {
                     return;
                 };
-                let w = s.spread(f32::from_le_bytes(*w));
+                let w = s.splat(f32::from_le_bytes(*w));
                 for (sum, x) in sums.iter_mut().zip(lanes) {
                     *sum = s.fuse(w, x, *sum);
                 }
@@ -958,31 +958,7 @@ fn combine(y: &mut [f32], x: &[u8], f: impl Fn(f32, f32) -> f32) {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-
-    struct Rand(u64);
-
-    impl Rand {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0 >> 11
-        }
-
-        /// A number from 1 to `n`.
-        fn upto(&mut self, n: usize) -> usize {
-            1 + (self.next() % n as u64) as usize
-        }
-
-        fn floats(&mut self, n: usize) -> Vec<f32> {
-            let one = |r: &mut Rand| (r.next() >> 20) as f32 / (1u64 << 32) as f32 - 0.5;
-            (0..n).map(|_| one(self)).collect()
-        }
-    }
-
-    fn bytes(x: &[f32]) -> Vec<u8> {
-        x.iter().flat_map(|x| x.to_le_bytes()).collect()
-    }
+    use crate::random::{bytes, Rand};
 
     /// An axis with a kernel that fits, and padding of up to 3 at each end.
     fn axis(r: &mut Rand, size: usize, kernel: usize) -> Sizes {

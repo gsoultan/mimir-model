@@ -5,6 +5,7 @@
 use super::{fuse, Program};
 use crate::error::{bail, Result};
 use crate::graph::{Attr, AttrValue, Ints, Op, Opcode, Value};
+use crate::kernels::attention::Attention;
 use crate::kernels::composite::{Conv, Linear};
 use crate::kernels::conv::{Fast, With};
 use crate::kernels::{broadcast, eval, transformer};
@@ -192,7 +193,7 @@ pub(super) enum Work {
     Matmul,
     Linear(Linear),
     /// Fast paths of whole composites.
-    Attention(transformer::Attention),
+    Attention(Attention),
     Gated(transformer::Gate),
     RmsNorm {
         n: usize,

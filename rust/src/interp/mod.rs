@@ -62,7 +62,7 @@ mod stdlib;
 
 use crate::error::{bail, Result};
 use crate::graph::{Graph, Value, ValueKind};
-use crate::kernels::{composite, conv, eval, renew, transformer, unrenew};
+use crate::kernels::{attention, composite, conv, eval, renew, transformer, unrenew};
 use crate::simd::Level;
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::{DType, File};
@@ -829,15 +829,15 @@ impl Run<'_, '_> {
             Work::Linear(l) => l.run([x, y], level, out, scratch, tick),
             Work::Attention(a) => {
                 let mask = inputs.get(3).filter(|_| s.inputs.len() == 4);
-                transformer::attention(
-                    (a, 0),
-                    [x, y, z],
+                a.look(mask, &mut scratch.common.shown)?;
+                let operands = attention::Operands {
+                    q: x,
+                    k: y,
+                    v: z,
                     mask,
-                    level,
-                    out,
-                    &mut scratch.floats,
-                    tick,
-                )
+                    shown: &scratch.common.shown,
+                };
+                a.run(0, &operands, level, out, &mut scratch.attention, tick)
             }
             Work::Gated(gate) => {
                 transformer::gated(*gate, x.data, y.data, level, out.data);
