@@ -20,6 +20,8 @@ use crate::graph::Opcode;
 use crate::kernels::attention::{self, Attention};
 use crate::kernels::composite::{self, sized, Common, Conv, Linear, Tick};
 use crate::kernels::conv::{self, Fast, With, MAX_THEN};
+use crate::kernels::map::{self, Map};
+use crate::kernels::matrix;
 use crate::kernels::transformer::{self, Gate};
 use crate::simd::Level;
 use crate::tensor::{TensorMut, TensorRef};
@@ -42,19 +44,25 @@ const LEAST: usize = 4_000;
 const LOOK_OUT: Duration = Duration::from_micros(50);
 
 /// The kernels whose work can be cut.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Kernel {
     Matmul,
+    /// With the length of the rows.
+    CloseMatmul(usize),
     Conv(Conv),
     FastConv(Fast, [Option<(Opcode, With)>; MAX_THEN]),
     Linear(Linear),
     Attention(Attention),
     Gated(Gate),
-    RmsNorm { n: usize, epsilon: f64 },
+    Map(Arc<Map>),
+    RmsNorm {
+        n: usize,
+        epsilon: f64,
+    },
 }
 
 /// A step to share.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Cut {
     kernel: Kernel,
     /// What the output is made of: rows, planes, heads; for `Linear`, rows
@@ -89,10 +97,14 @@ impl Cut {
         let mut together = 1;
         // The units, units that belong together, and nanoseconds in all.
         let (kernel, units, step, work) = match &s.work {
-            Work::Matmul => {
+            Work::Matmul { close } => {
                 let k = s.inputs.first().map_or(0, |a| a.dim(a.rank().max(1) - 1));
-                let work = elems.saturating_mul(k) / 4;
-                (Kernel::Matmul, elems / dim(1).max(1), 1, work)
+                let (kernel, each) = match close {
+                    true => (Kernel::CloseMatmul(k), 32),
+                    false => (Kernel::Matmul, 4),
+                };
+                let work = elems.saturating_mul(k) / each;
+                (kernel, elems / dim(1).max(1), 1, work)
             }
             Work::Conv(c) => {
                 let w = s.inputs.get(1).map_or(0, |w| product(&w.shape));
@@ -131,6 +143,11 @@ impl Cut {
             }
             // Eight elements at a time.
             Work::Gated(g) => (Kernel::Gated(*g), elems.div_ceil(8), 1, elems),
+            Work::Map(m) => {
+                let (blocks, cost) = m.blocks();
+                let work = blocks.saturating_mul(cost);
+                (Kernel::Map(Arc::clone(m)), blocks, 1, work)
+            }
             Work::RmsNorm { n, epsilon } => {
                 let (n, epsilon) = (*n, *epsilon);
                 let kernel = Kernel::RmsNorm { n, epsilon };
@@ -143,9 +160,10 @@ impl Cut {
             return None;
         }
         let size = crate::tensor::tensor_size(out.dtype, &out.shape).ok()?;
-        let bytes = match kernel {
+        let bytes = match &kernel {
             Kernel::Linear(_) | Kernel::FastConv(..) => 0,
             Kernel::Gated(_) => 32,
+            Kernel::Map(_) => 4 * map::BLOCK,
             _ => size / units,
         };
         let mut inputs = [None; MAX_INPUTS];
@@ -216,6 +234,8 @@ impl Cut {
                 )?;
             }
             Kernel::Attention(a) => a.ready(&mut own.attention)?,
+            Kernel::Map(m) => m.ready(&mut own.registers)?,
+            Kernel::CloseMatmul(k) => matrix::Matmul::ready(*k, &mut own.matrix)?,
             _ => {}
         }
         sized(&mut own.bytes, self.each * self.bytes)?;
@@ -257,12 +277,13 @@ impl Cut {
                 continue;
             }
             // What these have of a tensor as long as the output; the last
-            // eight elements of a gate may be fewer.
+            // eight elements of a gate may be fewer, and the last block.
             let from = first * self.bytes;
             let end = |d: &[u8]| (from + count * self.bytes).min(d.len());
             let some = |t: &TensorRef<'_>| (from.min(t.data.len()), end(t.data));
-            let size = match self.kernel {
+            let size = match &self.kernel {
                 Kernel::Gated(_) => end(x.data).saturating_sub(from),
+                Kernel::Map(_) => (count * self.bytes).min(self.size.saturating_sub(from)),
                 _ => count * self.bytes,
             };
             let mut to = TensorMut {
@@ -274,6 +295,15 @@ impl Cut {
             let fourth = self.inputs.get(3).is_some_and(|t| t.is_some());
             match &self.kernel {
                 Kernel::Matmul => composite::matmul(first, x, y, &mut to, tick)?,
+                Kernel::CloseMatmul(_) => {
+                    let shape = &self.out.shape;
+                    let m = matrix::Matmul {
+                        a: *x,
+                        b: *y,
+                        shape,
+                    };
+                    m.run(first, level, &mut own.matrix, to.data, tick)?;
+                }
                 Kernel::Conv(c) => composite::conv2d(c, first, x, y, &mut to, tick)?,
                 Kernel::Attention(a) => {
                     let operands = attention::Operands {
@@ -288,6 +318,11 @@ impl Cut {
                 Kernel::Gated(g) => {
                     tick()?;
                     transformer::gated(*g, cut(x, some(x)), cut(y, some(y)), level, to.data);
+                }
+                Kernel::Map(m) => {
+                    tick()?;
+                    let blocks = first..first + count;
+                    m.run(blocks, inputs, level, &mut own.registers, to.data)?;
                 }
                 Kernel::RmsNorm { n, epsilon } => {
                     tick()?;
@@ -316,6 +351,8 @@ struct Own {
     attention: attention::Own,
     bytes: Vec<u8>,
     linear: composite::Own,
+    matrix: matrix::Own,
+    registers: Vec<map::Register>,
     conv: conv::Own,
 }
 
@@ -585,7 +622,7 @@ impl<'p, 'a> Workers<'p, 'a> {
                     sized(g, data.len())?.copy_from_slice(data);
                 }
             }
-            lent.cut = Some(*cut);
+            lent.cut = Some(cut.clone());
             lent.plan = Some(Arc::clone(run.plan));
             lent.swap(run);
             lent.part(out);

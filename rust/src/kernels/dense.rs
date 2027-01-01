@@ -26,6 +26,9 @@ pub(super) trait Cells: Copy {
     fn wide<S: Simd>(self, s: S, at: usize) -> Option<S::W>;
     /// One of them; 0 if there is none.
     fn one(self, at: usize) -> f32;
+    /// Asks for the n from `at` on, which are needed soon, if there are as
+    /// many.
+    fn soon<S: Simd>(self, s: S, at: usize, n: usize);
 
     /// Copies those from `at` on.
     #[inline(always)]
@@ -49,6 +52,10 @@ impl Cells for &[f32] {
     fn run(self, at: usize, n: usize) -> Option<Self> {
         self.get(at..at + n)
     }
+
+    /// Does nothing: these were just decoded, or copied.
+    #[inline(always)]
+    fn soon<S: Simd>(self, _: S, _: usize, _: usize) {}
 
     #[inline(always)]
     fn wide<S: Simd>(self, s: S, at: usize) -> Option<S::W> {
@@ -80,6 +87,13 @@ impl Cells for Full<'_> {
     }
 
     #[inline(always)]
+    fn soon<S: Simd>(self, s: S, at: usize, n: usize) {
+        if let Some(x) = self.0.get(at..at + n) {
+            s.prefetch(x.as_flattened());
+        }
+    }
+
+    #[inline(always)]
     fn wide<S: Simd>(self, s: S, at: usize) -> Option<S::W> {
         s.wide_le(self.0.get(at..)?)
     }
@@ -94,6 +108,13 @@ impl Cells for Half<'_> {
     #[inline(always)]
     fn run(self, at: usize, n: usize) -> Option<Self> {
         self.0.get(at..at + n).map(Half)
+    }
+
+    #[inline(always)]
+    fn soon<S: Simd>(self, s: S, at: usize, n: usize) {
+        if let Some(x) = self.0.get(at..at + n) {
+            s.prefetch(x.as_flattened());
+        }
     }
 
     #[inline(always)]
@@ -112,6 +133,13 @@ impl Cells for Brain<'_> {
     #[inline(always)]
     fn run(self, at: usize, n: usize) -> Option<Self> {
         self.0.get(at..at + n).map(Brain)
+    }
+
+    #[inline(always)]
+    fn soon<S: Simd>(self, s: S, at: usize, n: usize) {
+        if let Some(x) = self.0.get(at..at + n) {
+            s.prefetch(x.as_flattened());
+        }
     }
 
     #[inline(always)]

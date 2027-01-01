@@ -52,6 +52,7 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
     let m = b.input(0, "m", F, &[2, 1, 64, 70]);
     let k = b.input(0, "k", F, &[24, 4, 5, 5]);
     let bias = b.input(0, "bias", F, &[1, 24, 1, 1]);
+    let part = b.input(0, "part", F, &[1, 8, 48, 1]);
     let mut outs = vec![];
     let to: (DType, &[i64]) = (F, &[2, 8, 48, 333]);
     let y = b.call(0, "linear.v1", &[x, w], to, vec![]);
@@ -65,6 +66,10 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
     outs.push(norm);
     let attention = vec![int("causal", 1)];
     outs.push(b.call(0, "attention.v1", &[norm, x, gate], same, attention));
+    // With operands that broadcast, along the last axis and the first.
+    let y = b.call(0, "gelu_erf.v1", &[x], same, vec![]);
+    let y = b.op(0, Opcode::MUL, &[y, part], same, vec![]);
+    let more = b.op(0, Opcode::ADD, &[y, x], same, vec![]);
     let conv = || {
         vec![
             ints("strides", &[1, 2]),
@@ -86,6 +91,7 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
         b.op(0, Opcode::SHRINK, &[outs[0]], less, attrs)
     });
     outs.push(b.op(0, Opcode::MAX, &[one, two], less, vec![]));
+    outs.push(more);
     for (i, y) in outs.iter().enumerate() {
         b.output(0, &format!("y{i}"), *y);
     }
@@ -95,6 +101,7 @@ fn everything() -> (Build, Vec<(&'static str, Tensor)>) {
         ("m", random(&[2, 1, 64, 70], 3)),
         ("k", random(&[24, 4, 5, 5], 4)),
         ("bias", random(&[1, 24, 1, 1], 5)),
+        ("part", random(&[1, 8, 48, 1], 6)),
     ];
     (b, feeds)
 }

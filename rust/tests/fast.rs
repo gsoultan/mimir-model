@@ -173,13 +173,13 @@ fn products() {
     for case in 0..400 {
         let (dt, unit) = dtypes[case % dtypes.len()];
         let k = match unit {
-            1 => 1 + r.below(100),
+            1 => 1 + r.below(200),
             _ => unit * (1 + r.below(768 / unit)),
         };
         // A few rows of x or, now and then, enough to be multiplied together.
         let most = if r.below(4) == 0 { 40 } else { 6 };
         let m = 1 + r.below(most);
-        let n = 1 + r.below(70);
+        let n = 1 + r.below(150);
         let w = weights(&mut r, dt, n, k);
         // Rows of very different sizes, some with values that cannot be
         // rounded to 8 bits, and blocks of zeros.
@@ -239,6 +239,36 @@ fn products() {
                     check(&what, y[i * n + j], want, (k + 2) as f64 * U * size + half);
                 }
             }
+        }
+    }
+}
+
+/// `matmul.v1`, with batches that broadcast.
+#[test]
+fn matrices() {
+    let mut r = Rand(0x0BAD_5EED_1234_5678);
+    for case in 0..200 {
+        let (m, k, n) = (1 + r.below(120), 1 + r.below(200), 1 + r.below(150));
+        let (p, q) = ([1, 3][r.below(2)], [1, 3][r.below(2)]);
+        let scale = [1.0, 1e-3, 1e18, 1e-30][r.below(4)];
+        let (mut a, b) = (r.floats(p * m * k, scale), r.floats(q * k * n, 1.0));
+        if case % 10 == 9 {
+            a[r.below(p * m * k)] = [f32::NAN, f32::INFINITY][r.below(2)];
+        }
+        let inputs = [&f32t(&[p, m, k], &a), &f32t(&[q, k, n], &b)];
+        let batch = p.max(q);
+        let y = call("matmul.v1", &[], &inputs, &[batch, m, n], true);
+        for (at, y) in y.iter().enumerate() {
+            let (i, row, column) = (at / n / m, at / n % m, at % n);
+            let (mut want, mut size) = (0.0, 0.0);
+            for t in 0..k {
+                let a = f64::from(a[(i % p * m + row) * k + t]);
+                let b = f64::from(b[(i % q * k + t) * n + column]);
+                want += a * b;
+                size += (a * b).abs();
+            }
+            let what = format!("case {case}: {i} {row} {column} of {m} {k} {n}");
+            check(&what, *y, want, k as f64 * U * size);
         }
     }
 }
@@ -551,5 +581,67 @@ fn rope() {
             y.iter().map(|y| y.to_bits()).collect::<Vec<_>>()
         };
         assert_eq!(run(true), run(false), "case {case}");
+    }
+}
+
+/// The elementwise composites, whose bodies become one step.
+#[test]
+fn activations() {
+    let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+    // The body's formula, whose own error the spec allows beside.
+    let erf = |x: f64| {
+        let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+        let terms = [
+            1.061405429,
+            -1.453152027,
+            1.421413741,
+            -0.284496736,
+            0.254829592,
+        ];
+        let sum = terms.iter().fold(0.0, |q, a| (q + a) * t);
+        (1.0 - sum * (-x * x).exp()).copysign(x)
+    };
+    // Each with its tolerance, for x and the result.
+    type Case<'a> = (&'a str, &'a dyn Fn(f64) -> f64, &'a dyn Fn(f64, f64) -> f64);
+    let relative = |x: f64, y: f64| (16.0 + 2.0 * x.abs()) * U * y.abs();
+    let near = |x: f64, k: f64| k * U * x.abs().max(1.0);
+    let cases: [Case<'_>; 9] = [
+        ("exp.v1", &f64::exp, &relative),
+        ("sigmoid.v1", &sigmoid, &relative),
+        ("silu.v1", &|x| x * sigmoid(x), &|x, y| {
+            (20.0 + 2.0 * x.abs()) * U * y.abs()
+        }),
+        ("tanh.v1", &f64::tanh, &|_, _| 16.0 * U),
+        ("erf.v1", &erf, &|_, _| 16.0 * U),
+        (
+            "gelu_erf.v1",
+            &|x| 0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2)),
+            &|x, _| near(x, 32.0),
+        ),
+        (
+            "gelu_tanh.v1",
+            &|x| 0.5 * x * (1.0 + (0.7978845608028654 * (x + 0.044715 * x * x * x)).tanh()),
+            &|x, _| near(x, 32.0),
+        ),
+        ("rsqrt.v1", &|x| 1.0 / x.sqrt(), &|_, y| 6.0 * U * y.abs()),
+        ("cos.v1", &f64::cos, &|x, _| (16.0 + 2.0 * x.abs()) * U),
+    ];
+    let mut r = Rand(0xAC71_7A7E_0123_4567);
+    for (key, f, tolerance) in cases {
+        // Up to 78: the exponential of a sigmoid's body overflows from 88 on,
+        // and the result is then 0.
+        for scale in [1e-3, 1.0, 6.0, 26.0] {
+            let n = 1 + r.below(3000);
+            let x = r.floats(n, scale);
+            let y = call(key, &[], &[&f32t(&[n], &x)], &[n], true);
+            for (x, y) in x.iter().zip(y) {
+                let x = f64::from(*x);
+                let want = f(x);
+                if want.is_nan() {
+                    continue;
+                }
+                check(&format!("{key} of {x}"), y, want, tolerance(x, want));
+            }
+        }
     }
 }

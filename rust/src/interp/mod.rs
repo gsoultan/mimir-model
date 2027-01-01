@@ -62,7 +62,7 @@ mod stdlib;
 
 use crate::error::{bail, Result};
 use crate::graph::{Graph, Value, ValueKind};
-use crate::kernels::{attention, composite, conv, eval, renew, transformer, unrenew};
+use crate::kernels::{attention, composite, conv, eval, matrix, renew, transformer, unrenew};
 use crate::simd::Level;
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::{DType, File};
@@ -825,7 +825,16 @@ impl Run<'_, '_> {
                 out.data.copy_from_slice(x.data);
                 Ok(())
             }
-            Work::Matmul => composite::matmul(0, x, y, out, tick),
+            Work::Matmul { close: false } => composite::matmul(0, x, y, out, tick),
+            Work::Matmul { close: true } => {
+                let shape = out.shape;
+                let m = matrix::Matmul {
+                    a: *x,
+                    b: *y,
+                    shape,
+                };
+                m.run(0, level, &mut scratch.matrix, out.data, tick)
+            }
             Work::Linear(l) => l.run([x, y], level, out, scratch, tick),
             Work::Attention(a) => {
                 let mask = inputs.get(3).filter(|_| s.inputs.len() == 4);
@@ -857,6 +866,10 @@ impl Run<'_, '_> {
             Work::FastConv(c, then) => {
                 let operands = conv::Operands::new(c, then.iter().copied(), &inputs);
                 c.run(&operands, level, &mut scratch.conv, out.data, tick)
+            }
+            Work::Map(m) => {
+                let (blocks, _) = m.blocks();
+                m.run(0..blocks, &inputs, level, &mut scratch.registers, out.data)
             }
             Work::Cumsum {
                 axis,

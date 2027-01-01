@@ -14,6 +14,8 @@ pub(crate) mod conv;
 mod dense;
 mod elementwise;
 pub(crate) mod fast;
+pub(crate) mod map;
+pub(crate) mod matrix;
 mod movement;
 pub(crate) mod quantized;
 mod reduce;

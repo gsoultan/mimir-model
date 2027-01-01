@@ -8,11 +8,13 @@ use crate::graph::{Attr, AttrValue, Ints, Op, Opcode, Value};
 use crate::kernels::attention::Attention;
 use crate::kernels::composite::{Conv, Linear};
 use crate::kernels::conv::{Fast, With};
+use crate::kernels::map::Map;
 use crate::kernels::{broadcast, eval, transformer};
 use crate::tensor::{tensor_size, Dims, TensorMut, TensorRef};
 use crate::DType;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Subgraphs and composites may nest this deep.
 const MAX_DEPTH: usize = 64;
@@ -190,7 +192,10 @@ pub(super) enum Work {
     },
     /// Copies the input's bytes.
     Copy,
-    Matmul,
+    /// Whether it may be within the tolerance of `matmul.v1`.
+    Matmul {
+        close: bool,
+    },
     Linear(Linear),
     /// Fast paths of whole composites.
     Attention(Attention),
@@ -207,6 +212,8 @@ pub(super) enum Work {
     /// The fast path, and elementwise operations on its output: each takes
     /// one of the inputs after the first two.
     FastConv(Box<Fast>, Vec<(Opcode, With)>),
+    /// Elementwise primitives one after another.
+    Map(Arc<Map>),
     Cumsum {
         axis: usize,
         exclusive: bool,
@@ -358,9 +365,14 @@ pub(super) fn build(prog: &Program<'_>, sym: &[Option<usize>]) -> Result<Plan> {
     }
 
     if prog.fast {
-        fuse::fuse(&mut b.steps, &|st| {
-            b.storages.get(st).is_none_or(|s| s.keep || s.dedicated)
-        });
+        let mut steps = std::mem::take(&mut b.steps);
+        let kept = |st| {
+            b.storages
+                .get(st)
+                .is_none_or(|s: &Storage| s.keep || s.dedicated)
+        };
+        fuse::fuse(&mut steps, &kept, &|t| b.known(t));
+        b.steps = steps;
     }
     b.renew(&mut updates)?;
     let steps = std::mem::take(&mut b.steps);

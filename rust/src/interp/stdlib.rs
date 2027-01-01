@@ -357,7 +357,8 @@ impl Builder<'_, '_> {
                 );
             }
         }
-        self.step(Work::Matmul, &[a, b], a.dtype, &shape)
+        let close = self.prog.fast && a.dtype == DType::F32;
+        self.step(Work::Matmul { close }, &[a, b], a.dtype, &shape)
     }
 
     /// `linear.v1` with x, and w if it is no float, in the computation

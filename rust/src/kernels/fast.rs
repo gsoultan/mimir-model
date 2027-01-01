@@ -477,8 +477,8 @@ pub(crate) struct Product<'a> {
     pub(crate) w: &'a [u8],
     /// The rows of activations.
     pub(crate) x: &'a [f32],
-    /// The same rounded to 8 bits, where that is allowed.
-    pub(crate) acts: Option<&'a Acts>,
+    /// The same rounded to 8 bits.
+    pub(crate) acts: &'a Acts,
 }
 
 /// Sets `y`, which has a row for each row of weights, to its products with
@@ -500,7 +500,7 @@ impl Job for Multiply<'_, '_> {
             DType::Q4_0 => multiply::<S, Q4_0>(s, p, row, y),
             DType::Q4_K => multiply::<S, Q4K>(s, p, row, y),
             DType::Q6_K => multiply::<S, Q6K>(s, p, row, y),
-            // Never with rounded activations.
+            // None else has rounded activations.
             _ => multiply::<S, Q8_0>(s, p, row, y),
         }
     }
@@ -520,27 +520,25 @@ fn multiply<S: Simd, R: Rows>(s: S, p: &Product<'_>, row: &mut [f32], y: &mut [f
         if let Some(next) = ahead.next() {
             s.prefetch(next);
         }
-        // Whether any product is still to be made, or made again because it
-        // is not finite, as it is if one of the scales is not.
-        let mut left = p.acts.is_none();
-        if let Some(acts) = p.acts {
-            let mut fours = y.chunks_exact_mut(ABREAST);
-            let mut i = 0;
-            for y in &mut fours {
-                left |= several::<S, R, ABREAST>(s, w, acts, i, y);
-                i += ABREAST;
-            }
-            for y in fours.into_remainder().chunks_exact_mut(1) {
-                left |= several::<S, R, 1>(s, w, acts, i, y);
-                i += 1;
-            }
+        // Whether any product is to be made again because it is not finite,
+        // as it is if one of the scales is not.
+        let mut left = false;
+        let mut fours = y.chunks_exact_mut(ABREAST);
+        let mut i = 0;
+        for y in &mut fours {
+            left |= several::<S, R, ABREAST>(s, w, p.acts, i, y);
+            i += ABREAST;
+        }
+        for y in fours.into_remainder().chunks_exact_mut(1) {
+            left |= several::<S, R, 1>(s, w, p.acts, i, y);
+            i += 1;
         }
         if !left {
             continue;
         }
         crate::quant::decode(p.dtype, w, row);
         for (x, y) in xs().zip(y) {
-            if p.acts.is_some() && y.is_finite() {
+            if y.is_finite() {
                 continue;
             }
             let n = dot(s, x, &*row);
