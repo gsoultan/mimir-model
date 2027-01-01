@@ -13,6 +13,7 @@ use common::graphs::{float, int, ints, Build};
 use mim::interp::{Program, Session, Until};
 use mim::{Code, DType, File, Opcode, Tensor, ValueKind};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 const F: DType = DType::F32;
@@ -36,6 +37,11 @@ fn random(shape: &[usize], seed: u64) -> Tensor {
         data,
     }
 }
+
+/// Held by the test that looks at the clock, for writing, and by the others,
+/// for reading: with their threads beside its own there are many for each
+/// core, and stopping can take as long as they please.
+static CLOCK: RwLock<()> = RwLock::new(());
 
 /// Every kernel that is shared, each with enough to do, on inputs of the
 /// graph and on what it computes: the outputs are those of each.
@@ -101,6 +107,7 @@ fn outputs(s: &mut Session<'_, '_>, feeds: &[(&str, Tensor)]) -> Vec<Vec<u8>> {
 
 #[test]
 fn any_number_of_threads_gives_the_same_bits() {
+    let _beside = CLOCK.read();
     let (b, feeds) = everything();
     let bytes = b.bytes();
     let file = File::parse(&bytes).unwrap();
@@ -121,6 +128,7 @@ fn any_number_of_threads_gives_the_same_bits() {
 
 #[test]
 fn sessions_on_many_threads_share_the_same_workers() {
+    let _beside = CLOCK.read();
     let (b, feeds) = everything();
     let bytes = b.bytes();
     let file = File::parse(&bytes).unwrap();
@@ -146,6 +154,7 @@ fn sessions_on_many_threads_share_the_same_workers() {
 
 #[test]
 fn a_shared_run_stops_when_told_to_and_runs_again() {
+    let _alone = CLOCK.write();
     // Too long for the deadline, and not for the test.
     let n = if cfg!(debug_assertions) { 400 } else { 1500 };
     let shape: (DType, &[i64]) = (F, &[n, n]);
@@ -205,6 +214,7 @@ fn stops(b: &Build, shape: &[usize], fast: bool) {
 /// Threads end when the caller's closure does, however it does.
 #[test]
 fn threads_end_with_the_closure() {
+    let _beside = CLOCK.read();
     let (b, feeds) = everything();
     let bytes = b.bytes();
     let file = File::parse(&bytes).unwrap();
